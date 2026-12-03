@@ -9,14 +9,18 @@ import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { WebSocket } from 'ws';
+import { STATE_DELTA_VERSION, StateReceiver } from '../game/shared/stateDelta.js';
+import { createStaticHandler } from '../game/server/http/static.js';
 import { Recorder, viewerIds } from '../arknights/replay/recorder.mjs';
+import { Collections } from '../arknights/collect/store.mjs';
 import { RULES, SCHEMA, battleViews, bundle, mergeIndexes, writeBundle } from '../arknights/replay/export.mjs';
-import { ROOT, parseArgs, createPreviewServer } from '../arknights/replay/server.mjs';
+import { ROOT, parseArgs, createPreviewServer, startPreview } from '../arknights/replay/server.mjs';
 
-async function staticPreview(t, setup = () => {}) {
+async function staticPreview(t, setup = () => {}, serve = (_req, res) => { res.writeHead(404); res.end(); }) {
   const root = temporary(t);
   setup(root);
-  const upstream = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  const upstream = http.createServer(serve);
   upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
   const proxy = createPreviewServer({ root, upstream: { port: upstream.address().port } });
   proxy.listen(0, '127.0.0.1'); await once(proxy, 'listening');
@@ -270,12 +274,144 @@ test('nonterminal and errored/incomplete battles are never exported', t => {
 
 test('finish accepts the sanitized backend terminal/outcome contract without inventing labels', t => {
   const { m, recorder, recordDir } = fixture(t, 1);
-  recorder.finish({ terminal: true, rules: RULES, phase: 'RESULT', round: m.round,
+  recorder.finish({ terminal: true, rules: RULES, version: 'act3autochess@V3_1', phase: 'RESULT', round: m.round,
     outcome: { summary: { victory: false, reason: 'left', roundsPassed: 0, errors: 0 } } });
   const manifest = JSON.parse(fs.readFileSync(path.join(recordDir, 'agent/index.json')));
+  assert.equal(manifest.commit, '3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa');
+  assert.equal(manifest.episodes[0].version, 'act3autochess@V3_1');
   assert.equal(manifest.episodes[0].victory, false);
   assert.equal(manifest.episodes[0].terminalReason, 'left');
   assert.equal(manifest.episodes[0].roundsPassed, 0);
+});
+
+test('collection export preserves a verified regulation command and its visible version', t => {
+  const store = new Collections(temporary(t));
+  const collection = store.create('Regulation command');
+  const matchId = 'm-regulation';
+  const match = { id: matchId, roomCode: 'TEST', seats: [{ playerId: 'pilot', seat: 0 }] };
+  const identity = { matchId, seat: 0, participantId: 'seat-0', playerId: 'pilot', epoch: 'e-1' };
+  const append = row => store.append(collection.id, 'players', { ...identity, ...row });
+  store.match(collection.id, match);
+  append({ kind: 'frame', clientSeq: 1, message: { t: 'm.state', kind: 'm.public', seq: 1,
+    full: { t: 'm.public', phase: 'PREP', round: 1, version: 'act3autochess@V3_1' } } });
+  append({ kind: 'frame', clientSeq: 2, message: { t: 'm.private', playerId: 'pilot', funds: 4 } });
+  append({ kind: 'frame', clientSeq: 3, message: { t: 'm.state', kind: 'm.public', seq: 2, base: 1,
+    patch: [[['round'], 2]] } });
+  const action = { t: 'g.command', effectId: 'aceffect_band_73', target: {} };
+  append({ kind: 'request', requestId: 'r-1', source: 'human', message: action, flushSeq: 3,
+    decision: { matchId, decisionSeq: 3, decisionEpoch: 'e-1' } });
+  append({ kind: 'ack', requestId: 'r-1', status: 'accepted' });
+  store.append(collection.id, 'verification', { ...identity, kind: 'handled', requestId: 'r-1', status: 'accepted', action });
+  store.finish(collection.id, matchId, { victory: false, reason: 'eliminated' });
+  const dataset = store.export(collection.id, 'all-human');
+  assert.equal(dataset.quality.samples, 1);
+  const sample = JSON.parse(fs.readFileSync(path.join(dataset.path, 'samples.jsonl'), 'utf8'));
+  assert.equal(sample.version, 'act3autochess@V3_1');
+  assert.equal(sample.observation.public.round, 2);
+  assert.deepEqual(sample.action, action);
+});
+
+test('native preview captures a regulation room in server combat', { timeout: 180000 }, async t => {
+  const root = temporary(t);
+  fs.symlinkSync(path.join(ROOT, 'game'), path.join(root, 'game'), 'dir');
+  const preview = await startPreview({ root, port: 0, host: '127.0.0.1', version: 'act3autochess@V3_1' });
+  t.after(preview.close);
+  const health = await (await fetch(`http://127.0.0.1:${preview.port}/healthz`)).json();
+  assert.equal(health.version, 'act3autochess@V3_1');
+  assert.equal(preview.version, health.version);
+  const ws = new WebSocket(`ws://127.0.0.1:${preview.port}/ws`);
+  t.after(() => ws.terminate());
+  const messages = [];
+  ws.on('message', data => messages.push(JSON.parse(data)));
+  await once(ws, 'open');
+  const send = (type, fields = {}) => ws.send(JSON.stringify({ t: type, ...fields }));
+  const waitFor = async predicate => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const message = messages.find(predicate);
+      if (message) return message;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail(`Missing native preview reply: ${messages.map(message => message.t)}`);
+  };
+  send('hello', { name: 'Probe', delta: STATE_DELTA_VERSION });
+  await waitFor(message => message.t === 'welcome');
+  send('room.create', { mode: 'solo', difficulty: 'NORMAL', version: 'act3autochess@V3_1', rid: 1 });
+  assert.equal((await waitFor(message => message.rid === 1)).t, 'ok');
+  const room = await waitFor(message => message.t === 'room.state');
+  send('room.contentReady', { cs: room.content.cs, rid: 2 });
+  assert.equal((await waitFor(message => message.rid === 2)).t, 'ok');
+  send('room.start', { rid: 3 });
+  assert.equal((await waitFor(message => message.rid === 3)).t, 'ok');
+  const opening = await waitFor(message => message.t === 'm.state' && message.kind === 'm.public');
+  const receiver = new StateReceiver();
+  const { message: briefing } = receiver.receive(opening);
+  assert.equal(briefing.phase, 'INFO_CHECK');
+  assert.equal(briefing.version, 'act3autochess@V3_1');
+  assert.equal(briefing.combatMode, 'server');
+  assert.equal(new Collections(root).list()[0].matches.length, 1);
+  send('g.infoReady', { setupRevision: briefing.setupRevision, rid: 4 });
+  assert.equal((await waitFor(message => message.rid === 4)).t, 'ok');
+  const delta = await waitFor(message => message.t === 'm.state' && message.base === opening.seq);
+  const { message: confirmed } = receiver.receive(delta);
+  assert(confirmed.phase === 'BAND_DRAFT' || (confirmed.phase === 'INFO_CHECK' && confirmed.players[0].ready));
+});
+
+test('browser warns on a historical rules SHA and clears the warning for the current replay',
+  { skip: !process.env.ARK_CHROME, timeout: 180000 }, async t => {
+    const oldCommit = '6ab2468279e926d107788f63d7fe219b85f67b4a';
+    const game = path.join(ROOT, 'game');
+    const serveStatic = createStaticHandler({ publicDir: path.join(game, 'public'),
+      dataDir: path.join(game, 'data'), sharedDir: path.join(game, 'shared') });
+    const { url } = await staticPreview(t, root => {
+      fs.symlinkSync(game, path.join(root, 'game'), 'dir');
+      const web = path.join(root, 'runtime/web');
+      fs.mkdirSync(web, { recursive: true });
+      fs.symlinkSync(path.join(ROOT, 'runtime/web/vendor'), path.join(web, 'vendor'), 'dir');
+      const agent = path.join(root, 'results/replays/public/dev/agent');
+      fs.mkdirSync(agent, { recursive: true });
+      const rows = [{ id: 'legacy', commit: oldCommit }, { id: 'current', commit: RULES }];
+      const episodes = rows.map(row => ({ ...row, file: `${row.id}.json`, config: 'solo:NORMAL', players: 1, seed: 17 }));
+      fs.writeFileSync(path.join(agent, 'index.json'), JSON.stringify({ schema: SCHEMA, episodes }));
+      for (const { id, file } of episodes) {
+        const steps = [{ playerId: 'ai_0', accepted: true, action: { t: 'g.leave' }, before: { round: 1 },
+          observation: { phase: 'RESULT', public: { phase: 'RESULT', round: 1, players: [] }, own: {} } }];
+        fs.writeFileSync(path.join(agent, file), JSON.stringify({ meta: { id, battles: [] }, steps }));
+      }
+    }, (req, res) => {
+      const { pathname, search } = new URL(req.url, 'http://localhost');
+      return serveStatic(req, res, pathname, search.slice(1));
+    });
+    const { default: puppeteer } = await import('puppeteer-core');
+    const browser = await puppeteer.launch({ executablePath: process.env.ARK_CHROME, headless: true,
+      pipe: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    const status = '[data-control=status]';
+    const waitForReplay = id => page.waitForFunction(expected =>
+      new URLSearchParams(location.search).get('replay') === expected &&
+      document.querySelector('[data-control=play]:enabled'), { timeout: 30000 }, id);
+    await page.goto(url + '/?replay=legacy', { waitUntil: 'domcontentloaded', timeout: 90000 });
+    await waitForReplay('legacy');
+    assert.match(await page.$eval(status, node => node.textContent), /旧版规则.*6ab2468.*3af8a38/);
+    await page.select('[data-control=episode]', 'current');
+    await waitForReplay('current');
+    assert.doesNotMatch(await page.$eval(status, node => node.textContent), /旧版规则|6ab2468/);
+  });
+
+test('mergeIndexes preserves each replay rules commit and season across bundles', () => {
+  const oldCommit = '6ab2468279e926d107788f63d7fe219b85f67b4a';
+  const newCommit = '3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa';
+  const oldIndex = { schema: SCHEMA, rules: oldCommit,
+    episodes: [{ id: 'legacy', file: 'episodes/legacy.json', steps: 2, bytes: 10 }] };
+  const newIndex = { schema: SCHEMA, commit: newCommit, version: 'act3autochess@V3_1',
+    episodes: [{ id: 'regulation', file: 'episodes/regulation.json', steps: 3, bytes: 20 }] };
+  const { agent } = mergeIndexes(oldIndex, [], newIndex, []);
+  assert.deepEqual(agent.episodes.map(episode => [episode.commit, episode.version]), [
+    [oldCommit, 'act2autochess'], [newCommit, 'act3autochess@V3_1'],
+  ]);
+  assert.deepEqual([agent.commit, agent.rules, agent.version], [undefined, undefined, undefined]);
+  assert.deepEqual([agent.totalSteps, agent.totalBytes], [5, 30]);
+  assert.equal(oldIndex.rules, oldCommit);
 });
 
 test('all repeated fields are reachable as the first native battle in their round', () => {

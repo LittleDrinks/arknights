@@ -1,12 +1,15 @@
 """Bounded unittest integration checks; no training or production game writes."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import py_compile
 import subprocess
+import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -16,11 +19,14 @@ from arknights.evaluate.process import JsonlProcess, run_command
 
 
 FIXTURE_BACKEND = '''import json, os, sys
+from arknights.evaluate.runner import RULES_COMMIT
 state = None
 for line in sys.stdin:
     request = json.loads(line)
     if request['cmd'] == 'reset':
-        state = {'terminal': False, 'seed': request['seed'], 'pid': os.getpid(), 'outcome': None}
+        version = request.get('version', 'act2autochess')
+        state = {'terminal': False, 'seed': request['seed'], 'pid': os.getpid(), 'outcome': None,
+                 'version': version, 'season': version.partition('@')[0], 'rules': RULES_COMMIT}
     elif request['cmd'] == 'act':
         victory = state['seed'] % 2 == 1
         individual = victory and state['seed'] % 4 == 3
@@ -116,11 +122,16 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(result.status, 'complete')
         pid = int(result.stdout)
         state = Path(f'/proc/{pid}/stat')
-        try:
-            process_state = state.read_text()
-        except FileNotFoundError:
-            return  # The OS may reap the killed child before or during this read.
-        self.assertEqual(process_state.rsplit(')', 1)[1].split()[0], 'Z')
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                process_state = state.read_text().rsplit(')', 1)[1].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            if process_state == 'Z':
+                return
+            time.sleep(.02)
+        self.fail(f'Child {pid} still running in state {process_state}')
 
     def test_jsonl_drains_stderr_and_records_raw(self):
         code = ("import sys,json,os\nfor line in sys.stdin:\n"
@@ -172,6 +183,51 @@ class ProcessTests(unittest.TestCase):
                 JsonlProcess(['/missing-program'])
 
 
+class NativeEvaluationTests(unittest.TestCase):
+    def test_default_plan_pins_real_session_despite_strategy_import_environment(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ):
+            os.environ.pop('ARK_GAME_VERSION', None)
+            script = Path(temporary) / 'change_environment.py'
+            script.write_text('''import os
+os.environ['ARK_GAME_VERSION'] = 'act3autochess@V3_1'
+
+def play(game):
+    assert game.observe()['version'] == 'act2autochess'
+    lookup = game.lookup({'kind': 'bands', 'limit': 1})
+    assert lookup['source'] == 'game/data/bands.json@3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa'
+    assert game.act({'type': 'leave'})['accepted']
+''')
+            run = evaluate(script, mode='solo', difficulty='NORMAL', seeds=(1,))
+            self.addCleanup(shutil.rmtree, run.path)
+            summary = verify_run(run.path)
+            self.assertEqual(summary['complete'], 1)
+            self.assertEqual(json.loads((run.path / 'spec.json').read_text())['version'], 'act2autochess')
+            trajectory = run.path / summary['games'][0]['id'] / 'trajectory'
+            request = json.loads((trajectory / 'requests.jsonl').read_text().splitlines()[0])['request']
+            self.assertEqual((request['cmd'], request['version']), ('reset', 'act2autochess'))
+            terminal = json.loads((trajectory / 'terminal.json').read_text())
+            self.assertEqual(terminal['version'], 'act2autochess')
+
+    def test_regulation_reset_is_saved_and_verified_by_the_real_evaluator(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / 'regulation.py'
+            script.write_text('''def play(game):
+    state = game.observe()
+    assert state['public']['modeId'] == 'mode_single_5'
+    assert state['version'] == 'act3autochess@V3_1'
+    lookup = game.lookup({'kind': 'bands', 'limit': 1})
+    assert lookup['source'] == 'game/data/versions/act3autochess-v3_1/bands.json@3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa'
+    assert game.act({'type': 'leave'})['accepted']
+''')
+            run = evaluate(script, mode='solo', difficulty='NORMAL', seeds=(1,),
+                           version='act3autochess@V3_1')
+        self.addCleanup(shutil.rmtree, run.path)
+        self.assertEqual(json.loads((run.path / 'spec.json').read_text())['version'], 'act3autochess@V3_1')
+        summary = verify_run(run.path)
+        self.assertEqual(summary['complete'], 1)
+        self.assertIs(summary['games'][0]['teamVictory'], False)
+
+
 class EvaluationTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -181,18 +237,28 @@ class EvaluationTests(unittest.TestCase):
         (package / 'evaluate').mkdir(parents=True)
         (package / '__init__.py').write_text('')
         source = Path(runner.__file__).parent
-        for name in ('__init__.py', 'runner.py', 'worker.py', 'process.py'):
+        shutil.copyfile(source.parent / '__main__.py', package / '__main__.py')
+        for name in ('__init__.py', 'runner.py', 'worker.py', 'process.py', 'dashboard.py'):
             (package / 'evaluate' / name).write_bytes((source / name).read_bytes())
         (package / 'adapter').mkdir()
         (package / 'adapter/__init__.py').write_text(FIXTURE_SESSION)
         (package / 'adapter/backend.py').write_text(FIXTURE_BACKEND)
         game = self.root / 'game'
         game.mkdir()
+        (game / 'shared').mkdir()
+        upstream = source.parents[1] / 'game'
+        for name in ('versions.js', 'constants.js', 'i18n.js', 'i18nPacks.js'):
+            shutil.copyfile(upstream / 'shared' / name, game / 'shared' / name)
+        shutil.copyfile(upstream / 'package.json', game / 'package.json')
         subprocess.run(['git', 'init', '-q', str(game)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(game), 'add', '.'], check=True, capture_output=True)
         subprocess.run(['git', '-C', str(game), '-c', 'user.name=Fixture', '-c',
                         'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
-                        'commit', '--allow-empty', '-qm', 'fixture rules'], check=True, capture_output=True)
+                        'commit', '-qm', 'fixture rules'], check=True, capture_output=True)
         commit = subprocess.check_output(['git', '-C', str(game), 'rev-parse', 'HEAD'], text=True).strip()
+        fixture_runner = package / 'evaluate/runner.py'
+        fixture_runner.write_text(fixture_runner.read_text().replace(
+            f"RULES_COMMIT = '{runner.RULES_COMMIT}'", f"RULES_COMMIT = '{commit}'", 1))
         # Only this fixture's initial admission pin changes; children still verify
         # the captured, pristine fixture commit independently at both boundaries.
         pin = patch.object(runner, 'RULES_COMMIT', commit)
@@ -203,6 +269,239 @@ class EvaluationTests(unittest.TestCase):
 
     def run_eval(self, **kwargs):
         return evaluate(self.script, root=self.root, seeds=(1,), timeout=3, **kwargs)
+
+    def test_unknown_registry_version_is_rejected_before_run_creation(self):
+        with self.assertRaisesRegex(ValueError, 'Invalid official version ID'):
+            self.run_eval(version='act3autochess@V2_2')
+        self.assertFalse((self.root / 'results').exists())
+
+    def test_cli_plan_reports_resolved_registry_version_and_rejects_unknown_ids(self):
+        cases = (
+            (None, None, 'act2autochess'),
+            ('act3autochess@V3_1', None, 'act3autochess@V3_1'),
+            ('act3autochess@V3_1', 'act2autochess@V2_1', 'act2autochess@V2_1'),
+            ('act3autochess@V2_2', None, None),
+            (None, 'act3autochess@V2_2', None),
+        )
+        for environment, explicit, expected in cases:
+            with self.subTest(environment=environment, explicit=explicit):
+                env = {'PATH': os.environ['PATH']}
+                if environment is not None:
+                    env['ARK_GAME_VERSION'] = environment
+                command = [sys.executable, '-m', 'arknights', 'evaluate', 'policy.py', '--suite', 'smoke', '--plan']
+                if explicit is not None:
+                    command.extend(('--version', explicit))
+                result = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, timeout=20)
+                if expected is None:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn('Invalid official version ID', result.stderr)
+                    self.assertEqual(result.stdout, '')
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    output = json.loads(result.stdout)
+                    self.assertEqual(output.get('version'), expected)
+                    self.assertEqual((output['seeds'], output['cases']), ([17], 1))
+                self.assertFalse((self.root / 'results').exists())
+
+    @staticmethod
+    def reseal(directory):
+        path = directory / 'seal.json'
+        seal = json.loads(path.read_text())
+        for relative in seal['files']:
+            content = (directory / relative).read_bytes()
+            seal['files'][relative] = {'sha256': hashlib.sha256(content).hexdigest(), 'bytes': len(content)}
+        path.write_text(json.dumps(seal))
+
+    def test_verifier_checks_resealed_lookup_version_and_source(self):
+        run = self.run_eval(version='act2autochess@V2_1')
+        directory = run.path / run.summary['games'][0]['id']
+        commit = json.loads((run.path / 'identity.json').read_text())['rules']['commit']
+        path = 'game/data/versions/act2autochess-v2_1/bands.json'
+        cases = (
+            ('correct', 'act2autochess@V2_1', f'{path}@{commit}', None),
+            ('wrong-version', 'act2autochess', f'{path}@{commit}', 'Lookup.*version'),
+            ('wrong-directory', 'act2autochess@V2_1', f'game/data/bands.json@{commit}', 'Lookup.*source'),
+            ('wrong-kind', 'act2autochess@V2_1', f'{path.replace("bands", "items")}@{commit}', 'Lookup.*source'),
+            ('wrong-sha', 'act2autochess@V2_1', f'{path}@6ab2468279e926d107788f63d7fe219b85f67b4a', 'Lookup.*source'),
+            ('short-sha', 'act2autochess@V2_1', f'{path}@{commit[:7]}', 'Lookup.*source'),
+            ('missing-source', 'act2autochess@V2_1', None, 'Lookup.*source'),
+            ('wrong-season', 'act2autochess@V2_1', f'{path}@{commit}', 'Lookup.*season'),
+            ('missing-season', 'act2autochess@V2_1', f'{path}@{commit}', 'Lookup.*season'),
+        )
+        for issue, version, source, error in cases:
+            with self.subTest(issue=issue):
+                archived = shutil.copytree(run.path, self.root / issue)
+                episode = archived / directory.name
+                trajectory = episode / 'trajectory'
+                requests = trajectory / 'requests.jsonl'
+                records = [json.loads(line) for line in requests.read_text().splitlines()]
+                records.insert(1, {'request': {'cmd': 'lookup', 'query': {'kind': 'bands'}}})
+                for seq, record in enumerate(records, 1):
+                    record['seq'] = seq
+                requests.write_text(''.join(json.dumps(record) + '\n' for record in records))
+                protocol = trajectory / 'protocol.jsonl'
+                records = [json.loads(line) for line in protocol.read_text().splitlines()]
+                lookup = {
+                    'kind': 'bands', 'season': 'act2autochess', 'version': version, 'entries': [],
+                }
+                if issue == 'wrong-season':
+                    lookup['season'] = 'act3autochess'
+                elif issue == 'missing-season':
+                    del lookup['season']
+                if source is not None:
+                    lookup['source'] = source
+                records.insert(1, {'ok': True, 'result': lookup})
+                protocol.write_text(''.join(json.dumps(record) + '\n' for record in records))
+                result_path = episode / 'result.json'
+                result = json.loads(result_path.read_text())
+                result['requests'] += 1
+                result_path.write_text(json.dumps(result))
+                self.reseal(episode)
+                self.reseal(archived)
+                if error is None:
+                    self.assertEqual(verify_run(archived)['complete'], 1)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        verify_run(archived)
+
+    def test_verifier_rejects_resealed_conflicting_or_missing_version_evidence(self):
+        run = self.run_eval(version='act2autochess')
+        episode = run.summary['games'][0]['id']
+        self.assertEqual(verify_run(run.path)['complete'], 1)
+        for issue in ('no plan version', 'wrong reset request', 'no reset state', 'wrong reset state', 'wrong observed state'):
+            with self.subTest(issue=issue):
+                copy = shutil.copytree(run.path, self.root / issue)
+                directory = copy / episode
+                if issue == 'no plan version':
+                    path = copy / 'spec.json'
+                    spec = json.loads(path.read_text())
+                    del spec['version']
+                    path.write_text(json.dumps(spec))
+                else:
+                    path = directory / 'trajectory' / ('requests.jsonl' if issue == 'wrong reset request' else 'protocol.jsonl')
+                    records = [json.loads(line) for line in path.read_text().splitlines()]
+                    if issue == 'wrong reset request':
+                        records[0]['request']['version'] = 'act3autochess@V3_1'
+                    elif issue == 'no reset state':
+                        del records[0]['state']
+                    else:
+                        records[int(issue == 'wrong observed state')]['state']['version'] = 'act3autochess@V3_1'
+                    path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+                    self.reseal(directory)
+                self.reseal(copy)
+                with self.assertRaisesRegex(ValueError, '[Vv]ersion|Reset'):
+                    verify_run(copy)
+
+    def test_verifier_rejects_resealed_missing_or_wrong_state_rules(self):
+        run = self.run_eval(version='act2autochess')
+        self.assertEqual(verify_run(run.path)['complete'], 1)
+        episode = run.summary['games'][0]['id']
+        for index, rules in ((0, '6ab2468279e926d107788f63d7fe219b85f67b4a'), (1, None)):
+            with self.subTest(index=index, rules=rules):
+                archived = shutil.copytree(run.path, self.root / f'wrong-rules-{index}')
+                directory = archived / episode
+                path = directory / 'trajectory/protocol.jsonl'
+                records = [json.loads(line) for line in path.read_text().splitlines()]
+                if rules is None:
+                    del records[index]['state']['rules']
+                else:
+                    records[index]['state']['rules'] = rules
+                path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+                self.reseal(directory)
+                self.reseal(archived)
+                with self.assertRaisesRegex(ValueError, 'Raw state rules'):
+                    verify_run(archived)
+
+    def test_verifier_rejects_wrong_reset_season_and_missing_observed_season(self):
+        run = self.run_eval(version='act3autochess@V3_1')
+        self.assertEqual(verify_run(run.path)['complete'], 1)
+        episode = run.summary['games'][0]['id']
+        for frame in ('reset', 'observe'):
+            with self.subTest(frame=frame):
+                archived = shutil.copytree(run.path, self.root / frame)
+                directory = archived / episode
+                path = directory / 'trajectory/protocol.jsonl'
+                records = [json.loads(line) for line in path.read_text().splitlines()]
+                if frame == 'reset':
+                    records[0]['state']['season'] = 'act2autochess'
+                else:
+                    del records[1]['state']['season']
+                path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+                self.reseal(directory)
+                self.reseal(archived)
+                with self.assertRaisesRegex(ValueError, 'Raw state.*season'):
+                    verify_run(archived)
+
+    def rewrite_run_version(self, run, *, version, commit=None):
+        directory = run.path / run.summary['games'][0]['id']
+        trajectory = directory / 'trajectory'
+        spec_path = run.path / 'spec.json'
+        spec = json.loads(spec_path.read_text())
+        if version is None:
+            del spec['version']
+        else:
+            spec['version'] = version
+        if commit is not None:
+            spec['identity']['rules']['commit'] = commit
+        spec_path.write_text(json.dumps(spec))
+        (run.path / 'identity.json').write_text(json.dumps(spec['identity']))
+
+        requests = trajectory / 'requests.jsonl'
+        records = [json.loads(line) for line in requests.read_text().splitlines()]
+        if version is None:
+            del records[0]['request']['version']
+        else:
+            records[0]['request']['version'] = version
+        requests.write_text(''.join(json.dumps(record) + '\n' for record in records))
+        protocol = trajectory / 'protocol.jsonl'
+        records = [json.loads(line) for line in protocol.read_text().splitlines()]
+        for record in records:
+            if 'state' in record:
+                state = record['state']
+                if commit is not None:
+                    state['rules'] = commit
+                if version is None:
+                    state['season'] = state.pop('version').split('@')[0]
+                else:
+                    state.update(version=version, season=version.split('@')[0])
+        protocol.write_text(''.join(json.dumps(record) + '\n' for record in records))
+        terminal = next(record['state'] for record in reversed(records) if 'state' in record)
+        state_bytes = (json.dumps(terminal, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        (trajectory / 'terminal.json').write_bytes(state_bytes)
+        digest = hashlib.sha256(state_bytes).hexdigest()
+        result_path = directory / 'result.json'
+        result = json.loads(result_path.read_text())
+        result.update(state=terminal, stateSHA256=digest)
+        result_path.write_text(json.dumps(result))
+        for name in ('manifest.json', 'summary.json'):
+            path = run.path / name
+            artifact = json.loads(path.read_text())
+            artifact['games'][0]['stateSHA256'] = digest
+            path.write_text(json.dumps(artifact))
+        self.reseal(directory)
+        self.reseal(run.path)
+
+    def test_verifier_rejects_consistent_but_unregistered_version_offline(self):
+        run = self.run_eval(version='act2autochess')
+        shutil.rmtree(self.root / 'game')
+        self.assertEqual(verify_run(run.path)['complete'], 1)
+        self.rewrite_run_version(run, version='act3autochess@V2_2')
+        with self.assertRaisesRegex(ValueError, 'Invalid official version ID'):
+            verify_run(run.path)
+
+    def test_verifier_accepts_legacy_covenant_evidence_without_version_fields(self):
+        run = self.run_eval(version='act2autochess')
+        self.rewrite_run_version(run, version=None, commit='6ab2468279e926d107788f63d7fe219b85f67b4a')
+        self.assertEqual(verify_run(run.path)['complete'], 1)
+
+    def test_verifier_rejects_legacy_rules_claim_on_regulation_evidence(self):
+        for explicit in (True, False):
+            with self.subTest(explicit=explicit):
+                run = self.run_eval(version='act3autochess@V3_1')
+                self.rewrite_run_version(run, version='act3autochess@V3_1' if explicit else None,
+                                         commit='6ab2468279e926d107788f63d7fe219b85f67b4a')
+                with self.assertRaisesRegex(ValueError, 'version|season'):
+                    verify_run(run.path)
 
     def test_isolated_terminal_outcomes_all_partner_seed_cases_and_seals(self):
         run = evaluate(self.script, root=self.root, seeds=(1, 2), partners=('original', 'mixed'),

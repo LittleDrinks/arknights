@@ -1,16 +1,21 @@
 """Verify saved player commands and open their native game recording."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
+
+
+DEFAULT_PREVIEW_VERSION = "act2autochess"
 
 
 def _safe(path):
@@ -27,14 +32,77 @@ def _json(path):
     return json.loads(_safe(path).read_text())
 
 
-def _atomic(path, value):
+def _stage_json(path, value):
     path = _safe(path)
-    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    with temporary.open("x") as stream:
-        json.dump(value, stream, ensure_ascii=False, allow_nan=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return temporary
+
+
+def _atomic(path, value):
+    temporary = _stage_json(path, value)
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _commit_publication(documents, artifacts):
+    staged, backups, installed, created = {}, {}, [], []
+    try:
+        for target, value in documents.items():
+            target = _safe(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staged[target] = _stage_json(target, value)
+            if target.exists():
+                backup = staged[target].with_suffix(".backup.tmp")
+                os.link(target, backup)
+                backups[target] = backup
+        for target, data in artifacts:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as stream:
+                created.append(target)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        for target, temporary in staged.items():
+            os.replace(temporary, target)
+            installed.append(target)
+    except BaseException as error:
+        rollback_errors = []
+        for target in reversed(installed + created):
+            backup = backups.pop(target, None)
+            try:
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, target)
+            except OSError as exc:
+                rollback_errors.append(f"{target}: {exc}")
+        if rollback_errors:
+            raise OSError("Replay publication rollback failed: " + "; ".join(rollback_errors)) from error
+        raise
+    finally:
+        for temporary in (*staged.values(), *backups.values()):
+            temporary.unlink(missing_ok=True)
+
+
+def _indexed_episodes(index):
+    for row in index["episodes"]:
+        episode = dict(row)
+        commit = row.get("commit") or row.get("rules") or index.get("commit") or index.get("rules")
+        if commit:
+            episode["commit"] = commit
+        episode["version"] = row.get("version") or index.get("version") or "act2autochess"
+        yield episode
 
 
 def _publish(root, bundle):
@@ -60,29 +128,51 @@ def _publish(root, bundle):
     recordings = json.loads(verified["recordings/index.json"])
     if not agent.get("episodes"):
         raise ValueError("No replay episodes")
+    reproduction = bundle.parent / "reproduction.json"
+    publication_key = _json(reproduction).get("publicationKey") if reproduction.exists() else None
     for ep in agent["episodes"]:
         name = "agent/" + ep["file"]
         if name not in verified or json.loads(verified[name]).get("meta", {}).get("id") != ep["id"]:
             raise ValueError("Missing/mismatched indexed episode")
+        if publication_key is not None:
+            if ep.get("commit") != publication_key["rules"] or ep.get("version") != publication_key["version"]:
+                raise ValueError("Replay bundle rules or version differ from publication identity")
+            ep["publicationKey"] = publication_key
     for recording in recordings:
         name = "recordings/" + recording["file"]
         if name not in verified or json.loads(verified[name]).get("name") != recording["name"]:
             raise ValueError("Missing/mismatched indexed recording")
-    lock = root / "results/replays/.publish.lock"
-    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    lock = _safe(root / "results/replays/.publish.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         ap, rp = _safe(live / "agent/index.json"), _safe(live / "recordings/index.json")
         old_a = _json(ap) if ap.exists() else {**agent, "episodes": []}
         old_r = _json(rp) if rp.exists() else []
+        if publication_key is not None:
+            existing = [ep["id"] for ep in old_a["episodes"] if ep.get("publicationKey") == publication_key]
+            if existing:
+                _atomic(bundle / "publication.json", {"episodes": existing,
+                    "totalEpisodes": len(old_a["episodes"]), "totalRecordings": len(old_r)})
+                return existing[0]
         ids = [x["id"] for x in old_a["episodes"] + agent["episodes"]]
         names = [x["name"] for x in old_r + recordings]
         if len(ids) != len(set(ids)) or len(names) != len(set(names)):
             raise ValueError("Replay index collision; existing recordings retained")
         if old_a["schema"] != agent["schema"]:
             raise ValueError("Replay index schema differs")
-        merged = {**old_a, "episodes": old_a["episodes"] + agent["episodes"]}
-        merged["totalSteps"] = sum(x["steps"] for x in merged["episodes"])
-        merged["totalBytes"] = sum(x.get("bytes", 0) for x in merged["episodes"])
+        episodes = [*_indexed_episodes(old_a), *_indexed_episodes(agent)]
+        merged = {**old_a, "episodes": episodes}
+        for key, episode_key in (("commit", "commit"), ("rules", "commit"), ("version", "version")):
+            if key not in old_a and key not in agent:
+                continue
+            values = {episode.get(episode_key) for episode in episodes}
+            if len(values) == 1 and None not in values:
+                merged[key] = values.pop()
+            else:
+                merged.pop(key, None)
+        merged["totalSteps"] = sum(x["steps"] for x in episodes)
+        merged["totalBytes"] = sum(x.get("bytes", 0) for x in episodes)
         all_recordings = old_r + recordings
         refs = {(x["name"], x["file"]) for x in all_recordings}
         for ep in merged["episodes"]:
@@ -99,38 +189,36 @@ def _publish(root, bundle):
             if target.exists():
                 raise FileExistsError(target)
             pending.append((target, data))
-        _atomic(bundle / "indexes-before.json", {"agent": old_a, "recordings": old_r})
-        for target, data in pending:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("xb") as stream:
-                stream.write(data)
-        ap.parent.mkdir(parents=True, exist_ok=True)
-        rp.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            _atomic(rp, all_recordings)
-            _atomic(ap, merged)
-        except BaseException:
-            _atomic(rp, old_r)
-            _atomic(ap, old_a)
-            raise
-        _atomic(bundle / "publication.json", {"episodes": [e["id"] for e in agent["episodes"]],
-            "totalEpisodes": len(merged["episodes"]), "totalRecordings": len(all_recordings)})
+        _commit_publication({
+            bundle / "indexes-before.json": {"agent": old_a, "recordings": old_r},
+            rp: all_recordings,
+            ap: merged,
+            bundle / "publication.json": {"episodes": [ep["id"] for ep in agent["episodes"]],
+                "totalEpisodes": len(episodes), "totalRecordings": len(all_recordings)},
+        }, pending)
         return agent["episodes"][0]["id"]
     finally:
         os.close(fd)
-        lock.unlink()
 
 
-def preview(*, root=None, port=38181):
+def preview(*, root=None, port=38181, version=None):
     """Start/reuse only this project's viewer; never replace an unrelated listener."""
     from arknights.adapter import RULES
     root = Path(root or Path(__file__).resolve().parents[2]).resolve()
     address = f"http://127.0.0.1:{port}"
+    if version is None:
+        version = os.environ.get("ARK_GAME_VERSION", DEFAULT_PREVIEW_VERSION)
+
+    def matches(health):
+        return (health.get("arknightsPreview") == 1 and health.get("rules") == RULES
+                and health.get("root") == str(root) and health.get("replayDir") is None
+                and health.get("version") == version)
+
     try:
         with urllib.request.urlopen(address + "/healthz", timeout=2) as response:
             health = json.load(response)
-        if health.get("arknightsPreview") != 1 or health.get("rules") != RULES or health.get("root") != str(root) or health.get("replayDir") is not None:
-            raise RuntimeError("Port is occupied by a different viewer: " + str(port))
+        if not matches(health):
+            raise RuntimeError(f"Port is occupied by a different viewer for season {version}: {port}")
         return address
     except urllib.error.URLError:
         pass
@@ -138,7 +226,8 @@ def preview(*, root=None, port=38181):
     logs.mkdir(parents=True, exist_ok=True)
     with (logs / f"preview-{port}.log").open("ab") as log:
         child = subprocess.Popen([shutil.which("node") or "node", str(Path(__file__).with_name("server.mjs")),
-            "--port", str(port)], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+            "--port", str(port)], cwd=root, env={**os.environ, "ARK_GAME_VERSION": version},
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     try:
         _atomic(logs / f"preview-{port}.json", {"pid": child.pid, "root": str(root), "port": port})
         for _ in range(50):
@@ -147,8 +236,7 @@ def preview(*, root=None, port=38181):
             try:
                 with urllib.request.urlopen(address + "/healthz", timeout=.5) as response:
                     health = json.load(response)
-                if (health.get("arknightsPreview") == 1 and health.get("root") == str(root)
-                        and health.get("rules") == RULES and health.get("replayDir") is None):
+                if matches(health):
                     return address
             except urllib.error.URLError:
                 pass
@@ -171,7 +259,7 @@ def replay(run, episode=None, *, root=None, port=38181, timeout=180, serve=True)
     This is saved-command replay, not another policy inference or a new score.
     Partial/failed evaluations cannot be published as complete recordings.
     """
-    from arknights.evaluate.runner import verify_run
+    from arknights.evaluate.runner import LEGACY_VERSION, verify_run
     from arknights.evaluate.process import JsonlProcess
     root = Path(root or Path(__file__).resolve().parents[2]).resolve()
     path = Path(run.path if hasattr(run, "path") else run)
@@ -179,6 +267,8 @@ def replay(run, episode=None, *, root=None, port=38181, timeout=180, serve=True)
         path = root / "results/runs" / path
     path = path.resolve()
     verify_run(path)
+    spec = _json(path / "spec.json")
+    version = spec.get("version", LEGACY_VERSION)
     summary = _json(path / "summary.json")
     rows = summary["games"]
     row = next((r for r in rows if r["id"] == episode), None) if episode else next((r for r in rows if r["status"] == "complete"), None)
@@ -196,7 +286,6 @@ def replay(run, episode=None, *, root=None, port=38181, timeout=180, serve=True)
     bundle = output / "bundle"
     command = [shutil.which("node") or "node", str(root / "arknights/adapter/backend.mjs"),
                "--root", str(root), "--record-dir", str(bundle)]
-    import os
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ARK_", "COOP_", "STRONGHOLD_"))
            and k not in ("NODE_OPTIONS", "NODE_PATH")}
     started = time.monotonic()
@@ -220,11 +309,13 @@ def replay(run, episode=None, *, root=None, port=38181, timeout=180, serve=True)
         if not report.get("ok"):
             raise RuntimeError(report)
     _atomic(output / "reproduction.json", {"sourceRun": str(path), "episode": row["id"],
+        "publicationKey": {"run": spec["run"], "episode": row["id"],
+                           "rules": spec["identity"]["rules"]["commit"], "version": version},
         "execution": "saved-command-replay-only", "inferenceRerun": False,
         "verifiedResponses": len(requests), "terminal": row.get("teamVictory"), "recording": report})
     verify_run(path)
+    address = preview(root=root, port=port, version=version) if serve else f"http://127.0.0.1:{port}"
     identifier = _publish(root, bundle)
-    address = preview(root=root, port=port) if serve else f"http://127.0.0.1:{port}"
     return {"url": address + "/?replay=" + identifier, "path": str(output), "episode": identifier}
 
 

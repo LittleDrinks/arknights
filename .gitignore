@@ -63,6 +63,8 @@ coverage/
 *.tsbuildinfo
 
 # Local configuration, logs and temporary output
+/.central
+/prompts/shared
 .env
 .env.*
 !.env.example

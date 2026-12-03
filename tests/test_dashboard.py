@@ -1,4 +1,5 @@
 """Queue admission, filesystem discovery and saved-result progress integration."""
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import tempfile
@@ -9,9 +10,10 @@ import subprocess
 import sys
 import unittest
 from unittest.mock import patch
+from arknights.adapter import RULES
 from arknights.evaluate.dashboard import Evaluations, latest_state, record_process
 import test_evaluate
-from arknights.evaluate import evaluate
+from arknights.evaluate import evaluate, submit, verify_run
 
 
 class DashboardTests(unittest.TestCase):
@@ -53,6 +55,79 @@ class DashboardTests(unittest.TestCase):
         linked.symlink_to(self.fixture.script)
         with self.assertRaises(ValueError):
             self.registry.submit({'script': 'linked.py'})
+
+    def test_queue_persists_concrete_version_at_submission(self):
+        request = {'script': 'policy.py', 'seeds': '1'}
+        with patch.dict(os.environ):
+            os.environ.pop('ARK_GAME_VERSION', None)
+            default = self.registry.submit(request)
+            os.environ['ARK_GAME_VERSION'] = 'act3autochess@V3_1'
+            regulation = self.registry.submit(request)
+            explicit = self.registry.submit({**request, 'version': 'act2autochess@V2_1'})
+            with self.assertRaisesRegex(ValueError, 'Invalid official version ID'):
+                self.registry.submit({**request, 'version': 'act3autochess@V2_2'})
+        restarted = Evaluations(self.root)
+        self.addCleanup(restarted.close)
+        self.assertEqual(restarted.list()['queue']['waiting'], 3)
+        for job, version in ((default, 'act2autochess'), (regulation, 'act3autochess@V3_1'),
+                             (explicit, 'act2autochess@V2_1')):
+            self.assertEqual(restarted.detail(job['id'])['config']['version'], version)
+
+    def test_queue_worker_requires_frozen_version_and_uses_it_over_environment(self):
+        request = {'script': 'policy.py', 'seeds': '1', 'version': 'act2autochess'}
+        old_job = self.registry.submit(request)
+        old_job['config'].pop('version')
+        old_path = self.registry.directory / 'jobs' / (old_job['id'] + '.json')
+        old_path.write_text(json.dumps(old_job))
+        job = self.registry.submit(request)
+
+        def run_worker(item):
+            return subprocess.run([sys.executable, '-m', 'arknights.evaluate.dashboard', 'work',
+                                   '--root', str(self.root), '--job', item['id']],
+                                  cwd=self.root, capture_output=True, text=True, timeout=15,
+                                  env={'PATH': os.environ['PATH'], 'ARK_GAME_VERSION': 'act3autochess@V3_1'})
+
+        rejected = run_worker(old_job)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('Queued job lacks a concrete version', rejected.stderr)
+        self.assertFalse((self.root / 'results/runs').exists())
+
+        completed = run_worker(job)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        run_path = Path(self.registry.detail(job['id'])['runPath'])
+        self.assertEqual(json.loads((run_path / 'spec.json').read_text())['version'], 'act2autochess')
+        self.assertEqual(verify_run(run_path)['complete'], 1)
+
+    def test_submit_sends_callers_version_to_existing_viewer(self):
+        root = self.root
+
+        class Viewer(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def respond(self, value):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(value).encode())
+
+            def do_GET(self):
+                self.respond({'arknightsPreview': 1, 'rules': RULES, 'root': str(root),
+                              'version': 'act2autochess', 'evaluations': True})
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                self.respond({'id': 'fixture', 'receivedVersion': request.get('version')})
+
+        with HTTPServer(('127.0.0.1', 0), Viewer) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                with patch.dict(os.environ, {'ARK_GAME_VERSION': 'act3autochess@V3_1'}):
+                    job = submit('policy.py', root=root, port=server.server_port, seeds='1')
+                self.assertEqual(job['receivedVersion'], 'act3autochess@V3_1')
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
 
     def test_restart_marks_active_job_failed_without_replaying_it(self):
         j = self.registry.submit({'script': 'policy.py', 'seeds': '1'})

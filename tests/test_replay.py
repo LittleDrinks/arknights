@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -102,6 +103,20 @@ class PublicationTests(unittest.TestCase):
                     preview(root=t)
                 process.terminate.assert_called_once()
                 process.wait.assert_called_once()
+
+    def test_preview_refuses_viewer_running_a_different_season(self):
+        with tempfile.TemporaryDirectory() as directory:
+            response = Mock()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            response.read.return_value = json.dumps({'arknightsPreview': 1, 'rules': RULES,
+                'root': directory, 'replayDir': None, 'version': 'act2autochess'}).encode()
+            with patch.dict(os.environ, {'ARK_GAME_VERSION': 'act3autochess@V3_1'}), \
+                    patch('arknights.replay.urllib.request.urlopen', return_value=response), \
+                    patch('arknights.replay.subprocess.Popen') as launch:
+                with self.assertRaisesRegex(RuntimeError, 'occupied'):
+                    preview(root=directory)
+                launch.assert_not_called()
 
 
 if __name__ == '__main__':

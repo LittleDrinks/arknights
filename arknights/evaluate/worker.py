@@ -46,7 +46,8 @@ def perform(spec, case, script, root, directory):
         # Session creates trajectory exclusively and performs reset itself.
         with Session(root=root, directory=directory / 'trajectory', timeout=spec['timeout'],
                      max_requests=spec['max_requests'], seed=case['seed'], mode=spec['mode'],
-                     difficulty=spec['difficulty'], partners=case['partner']) as game:
+                     difficulty=spec['difficulty'], partners=case['partner'],
+                     version=spec['version']) as game:
             returned = play(game)
             if inspect.isawaitable(returned):
                 if inspect.iscoroutine(returned):

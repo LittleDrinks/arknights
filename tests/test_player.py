@@ -6,6 +6,16 @@ from experiments.heuristic import play
 
 
 class PlayerTests(unittest.TestCase):
+    def test_real_solo_hard_session_uses_the_selected_version_for_lookup(self):
+        with Session(mode='solo', difficulty='HARD', version='act3autochess@V3_1') as game:
+            state = game.observe()
+            self.assertEqual(state['public']['modeId'], 'mode_single_9')
+            found = game.lookup({'kind': 'bands', 'id': 'band_price'})
+            self.assertEqual(found['version'], 'act3autochess@V3_1')
+            self.assertIn('/act3autochess-v3_1/bands.json@', found['source'])
+            self.assertTrue(game.act({'type': 'confirm'})['accepted'])
+            self.assertEqual(game.wait()['phase'], 'BAND_DRAFT')
+
     def test_adapter_execution_error_is_not_an_ordinary_rejected_move(self):
         class Child:
             def request(self, _):

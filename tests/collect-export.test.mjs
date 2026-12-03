@@ -46,6 +46,91 @@ test('unknown ack, partial captures and technical failures never become certifie
   assert.equal(matches[1].status,'partial');assert.equal(matches[1].victory,null);
   assert.equal(matches[2].status,'technical-failure');assert.equal(matches[2].complete,false);assert.equal(matches[2].victory,null);
 });
+test('capture journals redact nested TURN credentials and sensitive delta operations', t => {
+  const { store, id, append } = fixture(t);
+  const sentinel = 'CAPTURE_REDACTION_PROBE';
+  const urls = ['turn:relay.invalid'];
+  append({ kind: 'frame', clientSeq: 4, message: { t: 'p2p.config', enabled: true, iceServers: [
+    { urls, username: 'relay-user', credential: sentinel },
+    { urls, config: { Password: sentinel, accessToken: sentinel, client_secret: sentinel, apiKey: sentinel } },
+  ] } });
+  append({ kind: 'frame', clientSeq: 5, message: { t: 'm.state', kind: 'm.public', seq: 2, base: 1,
+    patch: [[['players', 0, 'credential'], sentinel], [['round'], 2]] } });
+  assert(!fs.readFileSync(store.file(id, 'players.jsonl'), 'utf8').includes(sentinel));
+  const frames = store.rows(id, 'players').slice(-2);
+  assert.deepEqual(frames[0].message.iceServers.map(server => server.urls), [urls, urls]);
+  assert.equal(Object.hasOwn(frames[0].message.iceServers[0], 'username'), false);
+  assert.deepEqual(frames[1].message.patch, [[['round'], 2]]);
+});
+
+test('capture journals retain peer signal metadata without SDP or ICE candidate text', t => {
+  const { store, id, append } = fixture(t);
+  const sentinel = 'PEER_SIGNAL_REDACTION_PROBE';
+  const signal = { t: 'p2p.signal', epoch: 'peer-1', from: 'peer-2' };
+  append({ kind: 'frame', message: { ...signal, description: { type: 'offer',
+    sdp: `v=0\r\na=ice-pwd:${sentinel}\r\na=candidate:0 1 UDP 1 192.0.2.10 1234 typ host\r\n` } } });
+  append({ kind: 'frame', message: { ...signal, candidate: {
+    candidate: `candidate:0 1 UDP 1 192.0.2.10 1234 typ host ufrag ${sentinel}`, sdpMid: 'data', sdpMLineIndex: 0 } } });
+  const bytes = fs.readFileSync(store.file(id, 'players.jsonl'), 'utf8');
+  assert(!bytes.includes(sentinel) && !bytes.includes('192.0.2.10'));
+  assert.deepEqual(store.rows(id, 'players').slice(-2).map(row => row.message), [
+    { ...signal, description: { type: 'offer' } },
+    { ...signal, candidate: { sdpMid: 'data', sdpMLineIndex: 0 } },
+  ]);
+});
+
+test('Regulation demonstration export retains the shown bond options and command cards', t => {
+  const { store, id, append } = fixture(t);
+  const groups = [['lateranoShip', 'lungmenShip'], ['sargonShip']];
+  const card = { effectId: 'aceffect_band_73', desc: 'Discount', descRaw: '<b>Discount</b>', cost: 1 };
+  const record = (requestId, decisionSeq, action) => {
+    append({ kind: 'request', requestId, source: 'human', message: action, flushSeq: decisionSeq,
+      decision: { matchId: 'm-real', decisionEpoch: 'e-1', decisionSeq } });
+    append({ kind: 'ack', requestId, status: 'accepted' });
+    store.append(id, 'verification', { kind: 'handled', matchId: 'm-real', requestId,
+      playerId: 'p_one', epoch: 'e-1', action, status: 'accepted' });
+  };
+  append({ kind: 'frame', clientSeq: 4, message: { t: 'm.public', version: 'act3autochess@V3_1',
+    phase: 'INFO_CHECK', bondDraw: 'regulation', bondChoice: { groups, picked: 0, hidden: 'private' } } });
+  record('bond-choice', 4, { t: 'g.bondGroup', idx: 1, setupRevision: 3 });
+  append({ kind: 'frame', clientSeq: 5, message: { t: 'm.public', version: 'act3autochess@V3_1', phase: 'PREP' } });
+  append({ kind: 'frame', clientSeq: 6, message: { t: 'm.private', playerId: 'p_one',
+    commandDraft: { id: 'command.7', choiceId: 'choice_1', cards: [{ ...card, hidden: 'private' }] } } });
+  record('command-choice', 6, { t: 'g.commandChoice', idx: 0, choiceId: 'command.7' });
+  const ref = store.export(id, 'all-human');
+  const samples = fs.readFileSync(path.join(ref.path, 'samples.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const bond = samples.find(sample => sample.action.t === 'g.bondGroup');
+  const command = samples.find(sample => sample.action.t === 'g.commandChoice');
+  assert.deepEqual(bond.observation.public.bondChoice, { groups, picked: 0 });
+  assert.equal(bond.observation.public.bondDraw, 'regulation');
+  assert.deepEqual(command.observation.own.commandDraft, { id: 'command.7', choiceId: 'choice_1', cards: [card] });
+  assert.equal(ref.projection, 'human-visible.v3');
+  assert.equal(bond.version, 'act3autochess@V3_1');
+  assert.equal(command.version, 'act3autochess@V3_1');
+});
+
+test('active command demonstration retains the visible cost, availability and legal targets', t => {
+  const { store, id, append } = fixture(t);
+  const command = { effectId: 'aceffect_band_73', type: 'ACTIVE', bandId: 'band_reg',
+    baseCost: 2, currentCost: 1, availType: 'ROUND_RESET', usesLeft: 1, cooldown: 0, usable: true, reason: null,
+    targetType: 'SHOP_SLOT', targetFilterType: 'EQUIP', targetTip: 'Choose equipment', targets: [{ slot: 2 }],
+    unlockType: 'NONE', unlockParam: [], next: null, desc: 'Discount' };
+  const action = { t: 'g.command', effectId: 'aceffect_band_73', target: { slot: 2 } };
+  append({ kind: 'frame', clientSeq: 4, message: { t: 'm.public', phase: 'PREP', round: 1, version: 'act3autochess@V3_1' } });
+  append({ kind: 'frame', clientSeq: 5, message: { t: 'm.private', playerId: 'p_one',
+    command: { ...command, targets: [{ slot: 2, hidden: 'private' }], internal: 'private' } } });
+  append({ kind: 'request', requestId: 'active-command', source: 'human', message: action, flushSeq: 5,
+    decision: { matchId: 'm-real', decisionEpoch: 'e-1', decisionSeq: 5 } });
+  append({ kind: 'ack', requestId: 'active-command', status: 'accepted' });
+  store.append(id, 'verification', { kind: 'handled', matchId: 'm-real', requestId: 'active-command',
+    playerId: 'p_one', epoch: 'e-1', action, status: 'accepted' });
+  const ref = store.export(id, 'all-human');
+  const samples = fs.readFileSync(path.join(ref.path, 'samples.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const sample = samples.find(entry => entry.action.t === 'g.command');
+  assert.deepEqual(sample.observation.own.command, command);
+  assert.deepEqual(sample.action, action);
+});
+
 test('restart marks interrupted matches partial; export processes do not interrupt live capture',t=>{
   const {store,id}=fixture(t);store.match(id,{id:'m-live',roomCode:'TEST',seats:[]});
   new Collections(path.resolve(store.root,'../..'));assert.equal(store.get(id).matches.at(-1).status,'recording');

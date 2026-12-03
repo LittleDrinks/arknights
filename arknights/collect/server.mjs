@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
-import { Collections, sha } from './store.mjs';
+import { Collections, decodeCaptureFrames, sha } from './store.mjs';
 import { capturedMatchClass } from './match.mjs';
 import { redact } from './projection.mjs';
+import { peerConfig, verifiedPublic } from './peer.mjs';
 const WEB = new URL('./web/', import.meta.url);
 const json = (res, value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
 const safeBody = async req => {
@@ -112,7 +113,13 @@ export class Collector {
           else if (action === 'timeline') {
             const url = new URL(req.url, 'http://local'), matchId = url.searchParams.get('match'), seat = Number(url.searchParams.get('seat'));
             this.authorizeSeat(id, matchId, seat, req);
-            json(res, this.store.rows(id, 'players').filter(r => r.matchId === matchId && r.seat === seat));
+            const journal = this.store.rows(id, 'players');
+            const selected = row => row.matchId === matchId && row.seat === seat;
+            const rows = journal.filter(selected);
+            if (url.searchParams.get('state') === 'decoded') {
+              const participants = new Set(rows.map(row => row.participantId));
+              json(res, decodeCaptureFrames(journal.filter(row => participants.has(row.participantId))).filter(selected));
+            } else json(res, rows);
           } else if (action === 'dataset') {
             this.requireOrganizer(id, req);
             const version = new URL(req.url, 'http://local').searchParams.get('version');
@@ -195,13 +202,15 @@ if (credentials) installProbe(net, credentials);\n`;
     const backend = new WebSocket(`ws://127.0.0.1:${upstream.port}/ws`);
     const epoch = randomUUID(), pending = [], decisions = new Map(), outstanding = new Map(), sentAcks = new Map(), pendingKeys = new Map(), unconfirmed = new Set();
     let playerId = null, open = false, closed = false;
+    let peers = null, lastSocketSeq = 0;
+    const peerDeliveries = new Map();
     const beforeRoom = [];
     this.connections.add(client); this.connections.add(backend);
     const match = () => this.active.get(playerId);
     const write = row => {
       const m = match(), seat = m?.players.get(playerId)?.seat;
       const entry = { participantId: p?.id, playerId, epoch, matchId: m?.captureId || null, seat: seat ?? null, ...row };
-      if (p) this.store.append(p.collectionId, 'players', entry);
+      if (p) return this.store.append(p.collectionId, 'players', entry);
       else if (this.automatic) beforeRoom.push(redact({ at: Date.now(), ...entry }));
     };
     const reply = message => { if (client.readyState === 1) client.send(JSON.stringify(message)); };
@@ -218,10 +227,39 @@ if (credentials) installProbe(net, credentials);\n`;
         }
         return;
       }
+      if (msg.t === 'collect.peer') {
+        const active = match();
+        if (!p || !peers || peers.matchId !== active?.captureId || active.ended || active.disposed ||
+            active.collectionId !== p.collectionId || msg.epoch !== epoch || !Number.isSafeInteger(msg.afterSeq) ||
+            msg.afterSeq < peers.firstSeq || msg.afterSeq > lastSocketSeq || !active.players.has(playerId)) return;
+        const snapshot = verifiedPublic(msg.frame, peers);
+        if (!snapshot) return;
+        const { t, epoch: peerEpoch, seq, payload, signature } = msg.frame;
+        const clientSeq = ++p.seq;
+        if (!write({ kind: 'frame', transport: 'peer', clientSeq, afterSeq: msg.afterSeq,
+          message: { t, epoch: peerEpoch, seq, payload, signature } })) return;
+        peers.seq = seq;
+        peerDeliveries.set(JSON.stringify([snapshot.deliveryEpoch, snapshot.deliverySeq]),
+          { clientSeq, afterSeq: msg.afterSeq, matchId: active.captureId });
+        if (peerDeliveries.size > 512) peerDeliveries.delete(peerDeliveries.keys().next().value);
+        return;
+      }
       if (msg.t === 'collect.decision') {
         if (p && msg.decision && typeof msg.action === 'string') {
           const d = msg.decision;
-          decisions.set(`${msg.rid ?? 'none'}:${msg.action}`, Object.fromEntries(['decisionId', 'decisionSeq', 'decisionEpoch', 'matchId', 'invokedAt'].map(k => [k, d[k]])));
+          const decision = Object.fromEntries(['decisionId', 'decisionSeq', 'decisionEpoch', 'matchId', 'invokedAt'].map(k => [k, d[k]]));
+          const delivery = d.publicDelivery;
+          if (typeof delivery?.epoch === 'string' && Number.isSafeInteger(delivery.seq) && delivery.seq > 0) {
+            decision.publicDelivery = { epoch: delivery.epoch, seq: delivery.seq };
+            const receipt = peerDeliveries.get(JSON.stringify([delivery.epoch, delivery.seq]));
+            if (receipt && receipt.matchId === d.matchId && d.decisionEpoch === epoch &&
+                Number.isSafeInteger(d.decisionSeq) && receipt.afterSeq <= d.decisionSeq && d.decisionSeq <= lastSocketSeq) {
+              decision.decisionSocketSeq = d.decisionSeq;
+              decision.decisionPublicSeq = receipt.clientSeq;
+              decision.decisionSeq = Math.max(d.decisionSeq, receipt.clientSeq);
+            }
+          }
+          decisions.set(`${msg.rid ?? 'none'}:${msg.action}`, decision);
           if (decisions.size > 512) decisions.delete(decisions.keys().next().value);
         }
         return;
@@ -293,6 +331,16 @@ if (credentials) installProbe(net, credentials);\n`;
       }
       if (p) {
         const seq = ++p.seq;
+        lastSocketSeq = seq;
+        if (msg.t === 'room.closed') peers = null;
+        if (msg.t === 'p2p.config') {
+          const matchId = match()?.captureId;
+          if (!matchId || msg.relayId === playerId || !msg.peers?.includes(playerId)) peers = null;
+          else if (msg.enabled !== true || msg.epoch !== peers?.epoch || peers.matchId !== matchId) {
+            const config = peerConfig(msg);
+            peers = config && { ...config, matchId, firstSeq: seq };
+          }
+        }
         if (msg.rid != null && outstanding.has(msg.rid) && ['ok', 'error'].includes(msg.t)) {
           const queue = outstanding.get(msg.rid), requestId = queue.shift(); if (!queue.length) outstanding.delete(msg.rid);
           this.pendingHandles.delete(pendingKeys.get(requestId)); pendingKeys.delete(requestId);

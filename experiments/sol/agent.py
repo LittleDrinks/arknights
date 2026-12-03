@@ -62,6 +62,7 @@ class Policy:
         self.cache, self.bad_tiles = {}, set()
         self.main, self.addons, self.round = None, (), None
         self.rejected, self.refreshes, self.buys, self.actions = set(), 0, 0, 0
+        self.attempted_commands = set()
         self.notes, self.engine_spent, self.last_lp = [], 0, None
         self.known_tiles, self.round_plans = {}, {}
         self.values, self.lineups, self.engines, self.garrison_cache = {}, {}, {}, {}
@@ -159,6 +160,7 @@ class Policy:
         if state['round'] != self.round:
             self.round = state['round']
             self.rejected, self.refreshes, self.buys, self.actions = set(), 0, 0, 0
+            self.attempted_commands.clear()
             self.notes, self.engine_spent = [], 0
             self.hurt = self.last_lp is not None and own['lp'] < self.last_lp
             self.last_lp = own['lp']
@@ -633,6 +635,7 @@ class Policy:
     def run(self):
         state = self.game.observe()
         waits = 0
+        selected_setup = None
         while not state['terminal']:
             self.pub = state['public']
             self.transition(state)
@@ -645,7 +648,11 @@ class Policy:
                 continue
             waits = 0
             ops = {a['t']: a for a in state['actions']}
-            if state['phase'] == 'INFO_CHECK':
+            group = ops.get('g.bondGroup', {}).get('targets')
+            if group and not self.pub.get('rerollVote') and selected_setup != self.pub['setupRevision']:
+                selected_setup = self.pub['setupRevision']
+                action = {'type': 'bondGroup', 'idx': group['idx'][0], 'setupRevision': selected_setup}
+            elif state['phase'] == 'INFO_CHECK':
                 print(compact({'event': 'opening', 'bans': sorted(self.banned), 'boss': self.boss,
                                'boss_public_text': self.boss_text, 'initial_main': self.main, 'addons': self.addons}), flush=True)
                 action = {'type': 'confirm', 'setupRevision': self.pub['setupRevision']}
@@ -658,14 +665,25 @@ class Policy:
                 choice = next((b for b in priority if b in ids), ids[0])
                 self.lookup('bands', choice)
                 action = {'type': 'band', 'bandId': choice}
+            elif 'g.diyBring' in ops:
+                action = {'type': 'diyBring', 'slots': []}
             elif 'g.choice' in ops:
                 action = self.choice(state)
+            elif 'g.commandChoice' in ops:
+                targets = ops['g.commandChoice']['targets']
+                action = {'type': 'commandChoice', 'choiceId': targets['choiceId'][0], 'idx': targets['idx'][0]}
             elif state['phase'] == 'PREP':
-                action = self.prep(state)
+                command = ops.get('g.command', {}).get('targets')
+                effect = command['effectId'][0] if command else None
+                if effect and effect not in self.attempted_commands:
+                    self.attempted_commands.add(effect)
+                    action = {'type': 'command', 'effectId': effect, 'target': command['target'][0]}
+                else:
+                    action = self.prep(state)
             else:
                 raise RuntimeError('SOL unknown live decision phase: ' + state['phase'])
             state, ok = self.attempt(state, action)
-            if not ok and action['type'] in ('confirm', 'band', 'choice', 'ready'):
+            if not ok and action['type'] in ('bondGroup', 'confirm', 'band', 'diyBring', 'choice', 'commandChoice', 'ready'):
                 raise RuntimeError('SOL mandatory decision rejected: ' + compact(action))
         self.report(state, 'terminal')
         print(compact({'event': 'outcome', 'outcome': state.get('outcome')}), flush=True)

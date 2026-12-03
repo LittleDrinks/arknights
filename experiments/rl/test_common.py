@@ -150,6 +150,20 @@ class CommonTests(unittest.TestCase):
         self.assertAlmostEqual(r0+gamma*r1, -c.potential(a))
         self.assertLessEqual(c.potential(b), .2)
 
+    def test_potential_counts_each_regulation_core_bond(self):
+        for bond_id in ('ursusShip', 'iberiaShip', 'lethaniaShip'):
+            with self.subTest(bond_id=bond_id):
+                observation = state()
+                observation['version'] = 'act3autochess@V3_1'
+                observation['round'] = 1
+                observation['own']['bonds'] = [
+                    {'bondId': bond_id, 'active': True, 'layers': 50},
+                    {'bondId': 'arcaneShip', 'active': True, 'layers': 200},
+                    {'bondId': 'yanShip', 'active': False, 'layers': 300},
+                    {'bondId': 'egirShip', 'active': True, 'off': True, 'layers': 400},
+                ]
+                self.assertAlmostEqual(c.potential(observation), 0.05121171572600098, places=14)
+
     @patch.object(c, 'Session', FakeSession)
     def test_rejection_mask_only_same_fingerprint_and_seed_reset(self):
         env = c.PlayerEnv(seed=11, reward_mode='sparse')

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { RULES } from './export.mjs';
+import { browserSource } from './server.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -24,11 +25,15 @@ export async function buildClient(root = ROOT) {
   const original = fs.readFileSync(path.join(root, 'game/public/index.html'), 'utf8');
   const styles = [...original.matchAll(/<link rel="stylesheet" href="(\/css\/[^\"]+)"\s*\/>/g)].map(m => m[1]);
   const inputs = {};
+  for (const name of ['arknights/replay/build.mjs', 'arknights/replay/server.mjs', 'arknights/collect/store.mjs']) {
+    inputs[name] = sha(fs.readFileSync(path.join(root, name)));
+  }
   inputs['game/public/index.html'] = sha(original);
   inputs['arknights/collect/web/replay.html'] = sha(fs.readFileSync(path.join(COLLECT, 'replay.html')));
   const resolveFile = url => {
     const candidates = url.startsWith('/collect/') ? [path.join(COLLECT, url.slice('/collect/'.length))]
       : url.startsWith('/vendor/') ? [path.join(root, 'runtime/web', url)]
+      : ['/js/main.js', '/js/screens/title.js'].includes(url) ? [path.join(root, 'game/public', url)]
       : url.startsWith('/shared/') ? [path.join(root, 'game', url)]
       : url.startsWith('/sim/') ? [path.join(root, 'game/server', url)]
       : [path.join(WEB, url), path.join(root, 'game/public', url)];
@@ -57,6 +62,7 @@ export async function buildClient(root = ROOT) {
         if (!file) throw Error('Missing browser module: ' + args.path);
         let contents = fs.readFileSync(file, 'utf8');
         inputs[path.relative(root, file)] = sha(contents);
+        contents = browserSource(args.path, root, contents);
         if (args.path === '/js/battle/runner.js') {
           // Server-authoritative play and recorded-event playback need no speculative local simulation.
           // The upstream warm-up downloads the entire simulator beside the renderer and can exhaust its load timeout.

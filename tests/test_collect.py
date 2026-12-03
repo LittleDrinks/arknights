@@ -1,12 +1,14 @@
 """Public Python/CLI contracts; no engine or torch dependency."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import unittest
+from unittest.mock import patch
 
 from arknights.adapter import RULES
 from arknights.collect import serve, export
@@ -34,11 +36,19 @@ class CollectTests(unittest.TestCase):
 
     def test_reuse_capable_viewer_close_does_not_stop_someone_elses_match_host(self):
         port = self.viewer(dict(arknightsPreview=1, rules=RULES, root=str(ROOT), replayDir=None,
-                                collect=dict(supported=True)))
-        handle = serve(root=ROOT, port=port)
-        self.assertEqual(handle.url, f'http://127.0.0.1:{port}/collect')
-        handle.close()
-        self.assertEqual(serve(root=ROOT, port=port).url, handle.url)
+                                version='act3autochess@V3_1', collect=dict(supported=True)))
+        with patch.dict(os.environ, {'ARK_GAME_VERSION': 'act3autochess@V3_1'}):
+            handle = serve(root=ROOT, port=port)
+            self.assertEqual(handle.url, f'http://127.0.0.1:{port}/collect')
+            handle.close()
+            self.assertEqual(serve(root=ROOT, port=port).url, handle.url)
+
+    def test_capture_refuses_viewer_running_a_different_season(self):
+        port = self.viewer(dict(arknightsPreview=1, rules=RULES, root=str(ROOT), replayDir=None,
+                                version='act2autochess', collect=dict(supported=True)))
+        with patch.dict(os.environ, {'ARK_GAME_VERSION': 'act3autochess@V3_1'}):
+            with self.assertRaisesRegex(RuntimeError, 'season'):
+                serve(root=ROOT, port=port)
 
     def test_occupied_old_viewer_explicitly_refuses_capture_without_restarting(self):
         port = self.viewer(dict(arknightsPreview=1, rules=RULES, root=str(ROOT), replayDir=None))

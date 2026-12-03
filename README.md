@@ -1,6 +1,6 @@
 # 卫戍协议 Agent
 
-完整玩家接口、统一策略测评、原游戏页面回放。固定复刻规则 `6ab2468`（盟约 `act2autochess`）；这不代表官方跨赛季通关能力。代码及问题跟踪：[LittleDrinks/arknights](https://github.com/LittleDrinks/arknights)，本次重构见 [#1](https://github.com/LittleDrinks/arknights/issues/1)。
+完整玩家接口、统一策略测评、原游戏页面回放。复刻引擎固定在 `v0.4.1`（`3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa`）。测评和预览默认使用盟约 `act2autochess`，设置 `ARK_GAME_VERSION=act3autochess@V3_1` 可使用规程·序列Ⅰ。测评结论仅适用于所选赛季的复刻规则。代码与问题跟踪见 [LittleDrinks/arknights](https://github.com/LittleDrinks/arknights) 和 [#1](https://github.com/LittleDrinks/arknights/issues/1)。
 
 ```text
 arknights/
@@ -67,6 +67,8 @@ def play(game):
 
 `ark preview` 默认启动原版联机和已保存回放，打开 **http://127.0.0.1:38181/**，服务器使用 VS Code 转发 **38181**。输入代号后选择「同盟模拟」建房，把同盟密钥或 `/?room=密钥` 链接发给朋友；其他玩家准备后房主开始。无需先进入采集页面；建房默认采集，同房间所有真人自动纳入记录。
 
+`/healthz` 的 `version` 字段显示当前预览赛季。`ark preview` 和 `ark collect serve` 只复用赛季匹配的服务。切换赛季前，等现有房间结束，再重启预览。
+
 公网部署先运行 `npm run build:web`（先完成 `ark vendor`），再启动预览。打包输出位于忽略提交的 `runtime/web/client*`：入口及渲染库提前加载，内容带版本号的脚本可长期缓存，网页入口每次检查更新。更新网页源码后须重新打包；服务启动会校验构建和源文件，拒绝使用过期产物。未打包时保留源码预览。SSH 反向代理无需更改。对局记录页 `/collect` 的每个真人席位均提供「原生回放」直达链接，操作明细和标注单独展开。
 
 测评调度器默认关闭。需要测评队列时，单独启动 `node arknights/replay/server.mjs --evaluations --port 38181`，再打开 `/evaluations`；不能在已有服务占用同一端口时重复启动。队列会执行已提交测评及准备回放，请按实验计划启用。
@@ -82,20 +84,25 @@ ark preview
 
 回放会核对原产物，重新执行保存的操作并逐响应比较，再录制真实战斗、追加到回放索引，返回 `http://127.0.0.1:38181/?replay=...`。这是保存操作的重放，不是重新运行模型推理。端口38181在服务器保持运行，使用VS Code端口转发。首次部署需要网页依赖和角色素材；服务器已有素材留在 `runtime/web`。清理后的精选回放清单位于服务器 `results/retained/README.md`。
 
-资料和规则分别固定版本；当前仅实现这个复刻赛季，不宣称任意赛季可直接运行，也不宣称镜像数值和官方逻辑完全一致。
+资料和规则分别固定版本。回放索引逐条记录规则提交和赛季，顶层仅保留所有条目共有的规则或赛季。预览打开旧规则回放时会提示规则差异，仍可查看已保存的轨迹。复刻数据和玩法以所选赛季的构建为准。
 
 ## 历史实验与检查
 
-历史实现及说明集中在 `arknights/evaluate/_legacy/`，VS Code默认隐藏。源代码按原SHA保留；实验大数据已按用户要求清理，精选数据集中在 `results/retained/`。服务器上可用以下兼容入口生成历史运行目录（依赖保留的本地Git历史）：
+`6ab2468` 是旧版盟约实验的规则提交。历史实现及说明保存在 `arknights/evaluate/_legacy/`，VS Code 默认隐藏。源代码按原 SHA 保留，精选数据集中在 `results/retained/`。执行 `legacy prepare` 和 `legacy ppo` 前，在独立目录检出对应的历史主仓库版本，将该目录中的 `game/` 固定到 `6ab2468`，并准备对应的历史依赖和结果。
 
 ```bash
 python3 -m arknights legacy prepare
 python3 -m arknights legacy ppo -- --help
+```
+
+当前版本的回归检查命令如下。
+
+```bash
 python3 -m unittest discover -s tests -p 'test_*.py'
 node --test tests/*.test.mjs
 ```
 
-公开代码不包含服务器的数据、模型、素材或依赖；新clone以当前测评和回放入口为准。历史重现实例需要相应历史源码、结果和环境。游戏更新时更换adapter实现及契约测试；不得原地修改冻结game再将结果当成旧版本复现。
+公开代码不包含服务器的数据、模型、素材或依赖。新检出的项目使用当前测评和回放入口。游戏更新时同步更新 Adapter 实现及契约测试。
 
 ## 默认房间采集
 
@@ -111,7 +118,7 @@ node --test tests/*.test.mjs
 - `battles/`：真实战斗录像；作战中逐帧落盘，正常完成后合成单份JSON。中断时保留已记录帧，重启恢复为 partial。
 - `annotations.jsonl`、`datasets/`：追加式标注及不可变导出版本。
 
-所有胜局、败局、退出、未完成和技术失败轨迹均保留，无自动清理或按胜率筛选。战斗录像采样为每3个模拟tick一帧，动作和网络状态记录不按此采样。原始证据会移除连接凭证；训练导出是另外的筛选投影，不会删除原始记录。当前投影仍非完整adapter数据集，不宣称已覆盖所有训练输入。
+所有胜局、败局、退出、未完成和技术失败轨迹均保留，无自动清理或按胜率筛选。战斗录像采样为每 3 个模拟 tick 一帧，动作和网络状态完整记录。连接凭证在落盘前脱敏，包括 TURN 用户名和凭证。标注页和原生回放通过解码后的时间线读取增量状态。训练导出按可见字段筛选，原始记录单独保留。
 
 从游戏标题页的「对局记录」，或直接打开 `/collect`，查看本浏览器参与的房间；房主可查看全部真人席位，朋友可查看自己的席位。可以回放操作/真实战斗、标注事件区间和导出已确认人工操作。无需重新执行对局。访问密钥保存在浏览器本地；清除浏览器存储会失去访问权限，服务器原始数据仍保留。不要共享组织者密钥。
 

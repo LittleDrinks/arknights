@@ -25,6 +25,20 @@ test('real Net request freezes invocation watermark across queue, epoch change, 
   n._onMessage(JSON.stringify({t:'ok',rid:sent[3].rid}));await nested;
 });
 
+test('a synchronous action from a decoded public delta records that delta watermark', () => {
+  const net = new Net({ timers: globalThis });
+  const sent = [];
+  net.status = 'online';
+  net.ws = { readyState: 1, send: raw => sent.push(JSON.parse(raw)) };
+  installProbe(net);
+  net._onMessage(JSON.stringify({ t: 'm.state', kind: 'm.public', seq: 1,
+    full: { t: 'm.public', phase: 'ROUND_START' }, _collect: { seq: 10, epoch: 'epoch', matchId: 'match' } }));
+  net.on('m.public', state => { if (state.phase === 'PREP') net.send('g.ready', { ready: true }); });
+  net._onMessage(JSON.stringify({ t: 'm.state', kind: 'm.public', seq: 2, base: 1, patch: [[['phase'], 'PREP']],
+    _collect: { seq: 11, epoch: 'epoch', matchId: 'match' } }));
+  assert.equal(sent.find(message => message.t === 'collect.decision' && message.action === 'g.ready')?.decision.decisionSeq, 11);
+});
+
 test('projection preserves dynamic draft/loadout/ops, piece lists and full manual parameters while excluding privileged sentinels',()=>{
   const observation=project({t:'m.public',phase:'BAND_DRAFT',hiddenBossId:'HIDDEN_SENTINEL',draft:{picks:{p_one:'band_a',p_two:'band_b'},skipsLeft:{p_one:2},turn:'p_one',turnSeconds:15}},
     {t:'m.private',playerId:'p_one',seed:'SEED_SENTINEL',spec:{power:'SPEC_SENTINEL'},otherPrivate:'OTHER_SENTINEL',loadout:{chess_1:{skill:2,module:'module_1'}},ops:{char_1:{potential:6,cultivate:3}},hand:[null,{uid:17,kind:'chess',id:'chess_1',items:[{uid:9,id:'item_1'}]}],board:[{uid:18,row:5,col:3,dir:'UP'}]},'p_one');

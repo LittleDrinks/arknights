@@ -22,7 +22,7 @@ from urllib.parse import unquote, urlsplit
 import uuid
 
 from .process import run_command
-from .runner import _safe_path, _write_json, sha_file
+from .runner import _resolve_version, _safe_path, _write_json, sha_file
 
 
 def now():
@@ -233,9 +233,11 @@ class Evaluations:
         label = request.get('label') or script.relative_to(self.root).as_posix()
         if not isinstance(label, str) or len(label) > 160:
             raise ValueError('Label must contain at most 160 characters')
+        version = _resolve_version(self.root, request.get('version'))
         job = dict(id=key, label=label, root=str(self.root), script=str(script), source='queue',
             status='queued', createdAt=now(), updatedAt=now(), error=None, planned=len(cases),
-            config=dict(seeds=selected, mode=mode, difficulty=difficulty, partners=partners, workers=workers, timeout=timeout, max_requests=8192),
+            config=dict(seeds=selected, mode=mode, difficulty=difficulty, partners=partners,
+                        workers=workers, timeout=timeout, max_requests=8192, version=version),
             # Capture neighboring policy imports too; reject changed source before dispatch.
             policyDirectory=str(script.parent),
             policySources={str(p): sha_file(_safe_path(p)) for p in script.parent.rglob('*.py') if '__pycache__' not in p.parts},
@@ -379,6 +381,9 @@ def work(root, key):
             time.sleep(.01)
     p = Path(root) / 'results/evaluations/jobs' / (key + '.json')
     job = read(p)
+    config = job['config']
+    if not isinstance(config.get('version'), str) or not config['version']:
+        raise ValueError('Queued job lacks a concrete version; submit it again')
     sources = {str(path): sha_file(_safe_path(path)) for path in Path(job['policyDirectory']).rglob('*.py') if '__pycache__' not in path.parts}
     if sources != job['policySources']:
         raise ValueError('Queued policy source tree changed')
@@ -386,7 +391,7 @@ def work(root, key):
         job.update(runId=path.name, runPath=str(path), updatedAt=now())
         _write_json(p, job)
     record_process(p.parent.parent / (key + '.processes'), os.getpid())
-    run = evaluate(job['script'], root=root, **job['config'], _created=created,
+    run = evaluate(job['script'], root=root, **config, _created=created,
         _started=lambda pid: record_process(p.parent.parent / (key + '.processes'), pid))
     job.update(status=run.summary['status'], updatedAt=now(), error=run.summary.get('guardError'))
     _write_json(p, job)

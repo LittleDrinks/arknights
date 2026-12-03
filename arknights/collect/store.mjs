@@ -1,11 +1,84 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
+import { StateReceiver } from '../../game/shared/stateDelta.js';
 import { RULES, safeId } from '../replay/export.mjs';
-import { redact, project, actionOf, PROJECTION } from './projection.mjs';
+import { redact, project, actionOf as covenantAction, PROJECTION } from './projection.mjs';
+import { acceptPublicDelivery, peerConfig, verifiedPublic } from './peer.mjs';
 export const SCHEMA = 'arknights.human-collection.v1';
 export const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const regulationFields = new Map([
+  ['g.bondGroup', ['idx', 'setupRevision']], ['g.diyBring', ['slots']],
+  ['g.command', ['effectId', 'target']], ['g.commandChoice', ['choiceId', 'idx']],
+]);
+
+function actionOf(message) {
+  const fields = regulationFields.get(message?.t);
+  if (!fields) return covenantAction(message);
+  const action = { t: message.t };
+  for (const field of fields) if (Object.hasOwn(message, field)) action[field] = message[field];
+  if (action.target) action.target = Object.fromEntries(['uid', 'slot', 'row', 'col']
+    .filter(field => Object.hasOwn(action.target, field)).map(field => [field, action.target[field]]));
+  return action;
+}
+
+export function decodeCaptureFrames(rows) {
+  const frameKey = (row, seq) => JSON.stringify([row.participantId, row.epoch, seq]);
+  const receipts = new Map(rows.filter(row => row.transport === 'peer')
+    .map(row => [frameKey(row, row.clientSeq), row]));
+  const afterSocket = new Map();
+  const moved = new Set();
+  for (const row of rows) {
+    const decision = row.kind === 'request' ? row.decision : null;
+    const publicSeq = decision?.decisionPublicSeq ?? decision?.decisionSeq;
+    const receipt = row.transport === 'peer' ? row : decision?.decisionSocketSeq != null &&
+      receipts.get(frameKey(row, publicSeq));
+    if (!receipt || receipt.matchId !== row.matchId) continue;
+    // Requests can reach the journal after newer frames even if invoked earlier.
+    const key = frameKey(row, decision?.decisionSocketSeq ?? receipt.afterSeq);
+    const entries = afterSocket.get(key) ?? [];
+    entries.push({ row, publicSeq: receipt.clientSeq });
+    afterSocket.set(key, entries);
+    moved.add(row);
+  }
+  const ordered = afterSocket.size ? rows.filter(row => !moved.has(row)).flatMap(row => {
+    const entries = row.kind === 'frame' && afterSocket.get(frameKey(row, row.clientSeq));
+    return entries ? [row, ...entries.sort((a, b) => a.publicSeq - b.publicSeq).map(entry => entry.row)] : [row];
+  }) : rows;
+  const streams = new Map();
+  return ordered.map(row => {
+    const frame = row.message;
+    if (row.kind !== 'frame' || !frame) return row;
+    const key = JSON.stringify([row.participantId, row.epoch]);
+    if (frame.t === 'room.closed') streams.delete(key);
+    else if (frame.t === 'room.state' && streams.get(key)?.roomCode !== frame.code) {
+      streams.set(key, { roomCode: frame.code, receiver: new StateReceiver() });
+    }
+    if (!streams.has(key)) streams.set(key, { receiver: new StateReceiver() });
+    const stream = streams.get(key);
+    if (!stream.delivery || stream.matchId !== row.matchId) {
+      stream.matchId = row.matchId;
+      stream.delivery = {};
+    }
+    if (frame.t === 'p2p.config') {
+      if (frame.enabled !== true || frame.epoch !== stream.peers?.epoch) stream.peers = peerConfig(frame);
+      return row;
+    }
+    let message = frame;
+    if (frame.t === 'm.state') {
+      ({ message } = stream.receiver.receive(frame));
+      if (!message) return { ...row, message, stateKind: frame.kind };
+    } else if (frame.t === 'p2p.frame') {
+      message = verifiedPublic(frame, stream.peers);
+      if (!message) return { ...row, message: null };
+      stream.peers.seq = frame.seq;
+    }
+    if (message.t === 'm.public' && !acceptPublicDelivery(stream.delivery, message)) return { ...row, message: null };
+    return message === frame ? row : { ...row, message };
+  });
+}
+
 function atomic(file, value) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   const fd = fs.openSync(tmp, 'wx', 0o600);
@@ -17,11 +90,13 @@ export class Collections {
   constructor(root, { recover = false } = {}) {
     this.root = path.resolve(root, 'results/collections'); this.failed = new Map(); this.chains = new Map();
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
-    if (recover) for (const c of this.list()) for (const m of c.matches) if (m.status === 'recording') {
-      m.status = 'partial'; m.complete = false; m.victory = null; m.failure = 'collector interrupted before terminal seal';
-      atomic(this.file(c.id, 'manifest.json'), c);
+    if (recover) for (const collection of this.list().filter(entry => entry.rules === RULES)) {
+      for (const match of collection.matches) if (match.status === 'recording') {
+        Object.assign(match, { status: 'partial', complete: false, victory: null, failure: 'collector interrupted before terminal seal' });
+        atomic(this.file(collection.id, 'manifest.json'), collection);
+      }
+      this.recoverBattles(collection.id);
     }
-    if (recover) for (const c of this.list()) this.recoverBattles(c.id);
   }
   file(id, name = 'manifest.json') { safeId(id); return path.join(this.root, id, name); }
   get(id) { return read(this.file(id)); }
@@ -135,9 +210,11 @@ export class Collections {
   export(id, profile = 'human-reviewed') {
     if (!['human-reviewed', 'all-human'].includes(profile)) throw Error('Unknown export profile');
     const collection = this.get(id);
-    if (collection.rules !== RULES || collection.projection !== PROJECTION || collection.schema !== SCHEMA) throw Error('Collection version mismatch');
+    if (collection.rules !== RULES || ![PROJECTION, 'human-visible.v1', 'human-visible.v2'].includes(collection.projection) ||
+        collection.schema !== SCHEMA) throw Error('Collection version mismatch');
     if (this.failed.has(id) || fs.existsSync(this.file(id, 'failure.json'))) throw Error('Capture storage failed');
     const players = this.rows(id, 'players'), verification = this.rows(id, 'verification');
+    const frames = decodeCaptureFrames(players.filter(row => row.kind === 'frame'));
     const revisions = this.rows(id, 'annotations'), latest = [...new Map(revisions.map(a => [a.annotationId, a])).values()];
     const samples = [], coverage = {}, exclusions = {};
     const exclude = reason => exclusions[reason] = (exclusions[reason] || 0) + 1;
@@ -155,11 +232,22 @@ export class Collections {
       if (v && (v.matchId !== m.id || v.playerId !== r.playerId || v.epoch !== r.epoch || JSON.stringify(actionOf(v.action)) !== JSON.stringify(action))) throw Error('Execution identity mismatch');
       if (r.source !== 'human' || v?.status !== 'accepted' || ack?.status !== 'accepted') { exclude('not-confirmed-human'); continue; }
       const d = r.decision;
-      if (!d || !Number.isSafeInteger(d.decisionSeq) || d.decisionSeq < 0 || d.decisionSeq > r.flushSeq || d.matchId !== m.id) { exclude('unaligned'); continue; }
-      const history = players.filter(p => p.kind === 'frame' && p.matchId === m.id && p.participantId === r.participantId && p.clientSeq <= d.decisionSeq);
-      const watermark = history.find(p => p.clientSeq === d.decisionSeq && p.epoch === d.decisionEpoch);
+      const socketSeq = d?.decisionSocketSeq ?? d?.decisionSeq;
+      const decisionSeq = Math.max(d?.decisionSeq, socketSeq);
+      if (!Number.isSafeInteger(d?.decisionSeq) || d.decisionSeq < 0 || !Number.isSafeInteger(socketSeq) ||
+          socketSeq < 0 || decisionSeq > r.flushSeq || d.matchId !== m.id) { exclude('unaligned'); continue; }
+      const peerSeq = d.decisionSocketSeq == null ? null : d.decisionPublicSeq ?? d.decisionSeq;
+      const history = frames.filter(p => p.matchId === m.id && p.participantId === r.participantId &&
+        (p.transport === 'peer' ? p.afterSeq <= socketSeq && p.clientSeq <= (peerSeq ?? r.flushSeq) : p.clientSeq <= socketSeq));
+      const watermark = history.find(p => p.clientSeq === decisionSeq && p.epoch === d.decisionEpoch);
       if (!watermark) { exclude('invalid-watermark'); continue; }
-      const pub = history.findLast(p => p.message.t === 'm.public'), own = history.findLast(p => p.message.t === 'm.private');
+      const pub = history.findLast(p => (p.stateKind ?? p.message?.t) === 'm.public');
+      if (d.publicDelivery && (pub?.message?.deliveryEpoch !== d.publicDelivery.epoch ||
+          pub.message.deliverySeq !== d.publicDelivery.seq || (peerSeq != null &&
+            (pub.transport !== 'peer' || pub.clientSeq !== peerSeq || pub.epoch !== d.decisionEpoch)))) {
+        exclude('missing-public-delivery'); continue;
+      }
+      const own = history.findLast(p => (p.stateKind ?? p.message?.t) === 'm.private');
       const observation = project(pub?.message, own?.message, r.playerId);
       if (!observation || !action) { exclude('missing-projection-or-action'); continue; }
       const seatRows = players.filter(p => p.matchId === m.id && p.seat === r.seat), pos = seatRows.indexOf(r);
@@ -167,7 +255,8 @@ export class Collections {
         seatRows.findIndex(e => e.eventId === a.start) <= pos && seatRows.findIndex(e => e.eventId === a.end) >= pos);
       if (profile === 'human-reviewed' && !annotations.some(a => ['great', 'usable'].includes(a.quality))) { exclude('unreviewed'); continue; }
       samples.push({ eventId: r.eventId, matchId: m.id, seat: r.seat, participantId: r.participantId,
-        splitGroup: `${id}:${m.roomCode}`, decisionSeq: d.decisionSeq, observationEventIds: [pub.eventId, own.eventId],
+        version: pub.message.version ?? 'act2autochess',
+        splitGroup: `${id}:${m.roomCode}`, decisionSeq, observationEventIds: [pub.eventId, own.eventId],
         observation, action, status: ack.status, verificationEventId: v.eventId,
         annotations: annotations.map(a => ({ annotationId: a.annotationId, revision: a.revision })),
         outcome: { complete: m.complete, status: m.status, teamVictory: m.victory,

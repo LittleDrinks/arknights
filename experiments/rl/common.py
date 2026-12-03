@@ -1,6 +1,6 @@
 """Shared CPU candidate-scoring environment. No legacy controller or legal-action oracle.
 
-Shortlist: at most 64 draft/choice/buy/reward/sell targets, 16 move sources,
+Shortlist: at most 64 draft/choice/command/buy/reward/sell targets, 16 move sources,
 8 evenly spaced visible deployment tiles (board-domain fallback on old adapters) plus each source's current tile, all published
 orientations, first 2 empty hand slots; 8 item x 8 carrier equip combinations
 (with each carrier's replacement items), 4 Art items x 8 tiles x orientations.
@@ -32,12 +32,11 @@ ACTION_DIM = 96
 TYPES = ('confirm', 'band', 'bandSkip', 'choice', 'buy', 'reward', 'refresh',
          'freeze', 'levelUp', 'sell', 'move', 'equip', 'art', 'destroy', 'ready', 'wait')
 PHASES = ('INFO_CHECK', 'BAND_DRAFT', 'ROUND_START', 'SP_DRAFT', 'PREP', 'COMBAT',
-          'UNITE', 'FINAL_ASSAULT', 'HIDDEN_CORE', 'RESULT')
+          'UNITE', 'FINAL_ASSAULT', 'HIDDEN_CORE', 'RESULT', 'CUSTOM_CHECK')
 SHORTLIST = __doc__.strip()
-# Public named CORE categories only (game/docs/research/02-bonds.md overview).
-# No activation thresholds, numerical stats, or hidden table values are encoded.
 CORE_BONDS = frozenset(('yanShip', 'sargonShip', 'victoriaShip', 'kjeragShip',
-                        'lateranoShip', 'egirShip', 'siracusaShip', 'kazimierzShip'))
+                        'lateranoShip', 'egirShip', 'siracusaShip', 'kazimierzShip',
+                        'ursusShip', 'iberiaShip', 'lethaniaShip'))
 
 
 def _json(value):
@@ -106,7 +105,7 @@ def _tiles(targets, deployment=None):
     return [tiles[round(i*(len(tiles)-1)/7)] for i in range(8)]
 
 
-def build_decision(state, references=None, blocked=None):
+def build_decision(state, references=None, blocked=None, selected_setup=None):
     own, public = state.get('own', {}), state.get('public', {})
     pieces = _pieces(own)
     shop = own.get('shop', {})
@@ -121,7 +120,7 @@ def build_decision(state, references=None, blocked=None):
                _core_layers(state)/100, public.get('teamLp', 0)/20,
                len(public.get('bannedChess', []))/20, len(public.get('disabledBonds', []))/20,
                float(own.get('ready', False)),
-               *[float(state.get('phase') == phase) for phase in PHASES], 0., 0.]
+               *[float(state.get('phase') == phase) for phase in PHASES], 0.]
     # No seed, RNG, hidden Match, or numeric data tables enter the network.
     visible = {'pieces': [{k: p[k] for k in ('id', 'kind', 'row', 'col', 'dir', 'golden', 'tier', 'items') if k in p}
                           for p in pieces], 'shop': shop, 'bonds': own.get('bonds', []),
@@ -129,6 +128,12 @@ def build_decision(state, references=None, blocked=None):
                    ('bossId', 'bannedChess', 'disabledBonds', 'factions', 'stageId', 'sp')},
                'band': own.get('bandId'), 'effects': own.get('effects', []),
                'deployment': own.get('deployment')}
+    if public.get('bondChoice'):
+        visible['bondChoice'] = public['bondChoice']
+    if own.get('commandDraft'):
+        visible['commandDraft'] = own['commandDraft']
+    if own.get('command'):
+        visible['command'] = own['command']
     obs = [_number(x) for x in numeric] + _hash_features(visible, 64)
     if len(obs) != OBS_DIM:
         raise AssertionError('Observation dimension changed')
@@ -142,10 +147,19 @@ def build_decision(state, references=None, blocked=None):
         else:
             if 'g.infoReady' in ops:
                 add('confirm', setupRevision=public.get('setupRevision', 0))
+            group = ops.get('g.bondGroup')
+            if group and not public.get('rerollVote'):
+                setup = group['setupRevision'][0]
+                if setup != selected_setup:
+                    for idx in group['idx']:
+                        if idx != public['bondChoice']['picked']:
+                            add('bondGroup', idx=idx, setupRevision=setup)
             for band in ops.get('g.band', {}).get('bandId', [])[:64]:
                 add('band', bandId=band)
             if 'g.bandSkip' in ops:
                 add('bandSkip')
+            if 'g.diyBring' in ops:
+                add('diyBring', slots=[])
             choice = ops.get('g.choice')
             if choice:
                 for idx in choice.get('idx', [])[:64]:
@@ -153,8 +167,15 @@ def build_decision(state, references=None, blocked=None):
                     if choice.get('choiceId'):
                         params['choiceId'] = choice['choiceId'][0]
                     add('choice', **params)
+            elif command_choice := ops.get('g.commandChoice'):
+                for idx in command_choice['idx'][:64]:
+                    add('commandChoice', idx=idx, choiceId=command_choice['choiceId'][0])
             # Mandatory choices remain explicit; ordinary prep only without a pending choice.
             elif state.get('phase') == 'PREP':
+                command = ops.get('g.command')
+                if command:
+                    for target in command['target'][:64]:
+                        add('command', effectId=command['effectId'][0], target=target)
                 for kind, field in (('buy', 'slot'), ('reward', 'idx'), ('sell', 'uid'), ('destroy', 'uid')):
                     for target in ops.get('g.'+kind, {}).get(field, [])[:64]:
                         add(kind, **{field: target})
@@ -199,30 +220,40 @@ def build_decision(state, references=None, blocked=None):
     features = []
     item_by_uid = {item['uid']: item for p in pieces for item in p.get('items', [])}
     item_by_uid.update(by_uid)
-    choice_cards = (own.get('personalChoice') or public.get('sp') or {}).get('cards', [])
+    choice_cards = {
+        'choice': (own.get('personalChoice') or public.get('sp') or {}).get('cards', []),
+        'commandChoice': (own.get('commandDraft') or {}).get('cards', []),
+    }
     for action in actions:
         kind = action['type']
+        command_target = action.get('target', {}) if kind == 'command' else {}
         source = item_by_uid.get(action.get('uid', action.get('itemUid')), {})
-        target = by_uid.get(action.get('targetUid'), {})
-        slot = action.get('slot') if kind == 'buy' else action.get('idx') if kind == 'reward' else None
-        slots = shop.get('slots', []) if kind == 'buy' else (shop.get('rewardOffer') or {}).get('slots', [])
+        target = by_uid.get(command_target.get('uid', action.get('targetUid')), {})
+        slot = action.get('slot', command_target.get('slot'))
+        slots = shop.get('slots', [])
+        if kind == 'reward':
+            slot = action.get('idx')
+            slots = (shop.get('rewardOffer') or {}).get('slots', [])
         offer = slots[slot] if isinstance(slot, int) and slot < len(slots) else {}
         offer = offer or {}
-        to = action.get('to', {})
+        to = action.get('to', command_target)
         nums = [offer.get('price', 0)/30, source.get('tier', 0)/6 if source.get('tier') else 0,
                 float(source.get('golden', False)), len(source.get('items', []))/2,
                 source.get('row', -1)/20, source.get('col', -1)/10,
                 to.get('row', action.get('row', -1))/20, to.get('col', action.get('col', -1))/10,
-                float(to.get('area') == 'hand'), to.get('idx', -1)/10,
+                float(to.get('area') == 'hand'), to.get('idx', command_target.get('slot', -1))/10,
                 len(target.get('items', []))/2, float('replaceUid' in action),
                 float(kind == 'ready'), float(kind == 'wait'), target.get('row', -1)/20, target.get('col', -1)/10]
         semantic = {k: v for k, v in action.items() if k not in ('uid', 'itemUid', 'targetUid', 'replaceUid', 'revision')}
         choice_idx = action.get('idx')
-        selected_card = choice_cards[choice_idx] if kind == 'choice' and isinstance(choice_idx, int) and 0 <= choice_idx < len(choice_cards) else None
-        semantic.update(source=source.get('id'), target=target.get('id'), offer=offer,
+        cards = choice_cards.get(kind, [])
+        selected_card = cards[choice_idx] if isinstance(choice_idx, int) and 0 <= choice_idx < len(cards) else None
+        semantic.update(source=source.get('id'), target=command_target if kind == 'command' else target.get('id'), offer=offer,
                         selected_card=selected_card,
                         replaced_item=item_by_uid.get(action.get('replaceUid'), {}).get('id'),
                         reference=(references or {}).get(source.get('id'), None))
+        if kind == 'command' and target:
+            semantic['target_piece'] = target.get('id')
         features.append([float(kind == t) for t in TYPES] + [_number(n) for n in nums]
                         + _hash_features(semantic, 64))
     return Decision(obs, features, actions, bool(state.get('terminal')))
@@ -284,6 +315,7 @@ class PlayerEnv:
         self.episode += 1
         self.steps, self.requests, self.no_progress = 0, 1, 0
         self.blocked = set()
+        self.selected_setup = None
         directory = self.directory / f'episode-{self.episode:06d}-seed-{self.seed}-{uuid.uuid4().hex[:8]}' if self.directory else None
         self.session = Session(root=self.root, directory=directory, timeout=self._remaining(), max_requests=8192,
                                seed=self.seed, mode=self.mode, difficulty=self.difficulty, partners=self.partners)
@@ -319,6 +351,8 @@ class PlayerEnv:
                 reply = self._bounded_call(self.session.act, action)
                 state, info['accepted'] = reply['state'], reply['accepted']
                 info['result'] = reply.get('result')
+                if info['accepted'] and action['type'] == 'bondGroup':
+                    self.selected_setup = action['setupRevision']
             self.requests += 1
             self.steps += 1
             same = fingerprint(previous) == fingerprint(state)
@@ -337,7 +371,7 @@ class PlayerEnv:
             reward = sparse
             if self.reward_mode == 'potential':
                 reward += self.gamma * potential(state) - potential(previous)
-            self.decision = build_decision(state, blocked=self.blocked)
+            self.decision = build_decision(state, blocked=self.blocked, selected_setup=self.selected_setup)
             if not terminated and not self.decision.actions:
                 raise RuntimeError('Live decision shortlist exhausted after rejections')
             if not terminated and (self.steps >= self.max_steps or self.no_progress >= 64
@@ -440,6 +474,7 @@ def play(game):
         torch.set_num_threads(1)
     state = game.observe()
     blocked, previous, no_progress = set(), None, 0
+    selected_setup = None
     for _ in range(8188):
         if state['terminal']:
             return
@@ -452,7 +487,7 @@ def play(game):
         previous = mark
         if no_progress >= 64:
             raise RuntimeError('RL inference made no progress')
-        decision = _API.build_decision(state, blocked=blocked)
+        decision = _API.build_decision(state, blocked=blocked, selected_setup=selected_setup)
         if not decision.actions:
             raise RuntimeError('RL inference shortlist exhausted')
         with torch.no_grad():
@@ -465,6 +500,8 @@ def play(game):
             reply = game.act(action)
             if not reply['accepted']:
                 blocked.add(_API.action_key(action))
+            elif action['type'] == 'bondGroup':
+                selected_setup = action['setupRevision']
             state = reply['state']
     raise RuntimeError('RL inference request budget exhausted')
 '''

@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { PlayerGame, RULES } from '../arknights/adapter/backend.mjs';
+import { bbCap, officialBbMax } from '../game/shared/plugins/officialBounds.js';
+import { getDefaultSource, reloadDataSources } from '../game/server/sim/simdata.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const backend = path.join(root, 'arknights/adapter/backend.mjs');
@@ -41,6 +43,164 @@ function keysDeep(value) {
   return Object.entries(value).flatMap(([key, child]) => [key, ...keysDeep(child)]);
 }
 
+test('regulation coop seed 126 enters combat for all native and custom partner profiles', async t => {
+  const game = await create(t);
+  for (const partners of ['original', 'mixed', 'weak']) await t.test(partners, async () => {
+    let state = await game.reset({ seed: 126, version: 'act3autochess@V3_1', mode: 'coop', difficulty: 'NORMAL', partners });
+    await accepted(game, { type: 'confirm' });
+    for (let attempt = 0; attempt < 40 && !state.actions.some(action => action.t === 'g.band'); attempt++) {
+      state = await game.wait();
+    }
+    assert(state.actions.some(action => action.t === 'g.band' && action.targets.bandId.includes('band_amiya')));
+    await accepted(game, { type: 'band', bandId: 'band_amiya' });
+    for (let attempt = 0; attempt < 40 && state.phase !== 'CUSTOM_CHECK'; attempt++) state = await game.wait();
+    assert.equal(state.phase, 'CUSTOM_CHECK');
+    assert(Object.values(state.public.diyCheck.confirmed).slice(1).every(Boolean));
+    await accepted(game, { type: 'diyBring', slots: [] });
+    for (let attempt = 0; attempt < 40 && state.phase !== 'PREP'; attempt++) state = await game.wait();
+    assert.equal(state.phase, 'PREP');
+    await accepted(game, { type: 'ready' });
+    for (let attempt = 0; attempt < 40 && state.phase !== 'COMBAT'; attempt++) state = await game.wait();
+    assert.equal(state.phase, 'COMBAT');
+  });
+});
+
+test('regulation reset and close preserve Node research fallback for the default simulator', async t => {
+  await reloadDataSources();
+  const enemy = 'enemy_10026_vtzepl';
+  const token = 'token_10057_svash2_eagle';
+  const resolveDefaults = () => ({
+    enemy: getDefaultSource().getEnemy(enemy), token: getDefaultSource().getToken(token),
+  });
+  const before = resolveDefaults();
+  assert(before.enemy);
+  assert(before.token);
+  const game = await create(t);
+  await game.reset({ seed: 1, version: 'act3autochess@V3_1', difficulty: 'NORMAL' });
+  await game.close();
+  const after = resolveDefaults();
+  assert.equal(after.enemy?.id, before.enemy.id);
+  assert.equal(after.token?.id, before.token.id);
+  assert.deepEqual(after, before);
+  await reloadDataSources();
+  assert.deepEqual(resolveDefaults(), before);
+});
+
+test('native battle bond data and blackboard caps follow each season across interleaved games', async t => {
+  const regulation = await create(t);
+  const covenant = await create(t);
+  const enterBattle = async (game, version) => {
+    let state = await game.reset({ seed: 1, version, difficulty: 'NORMAL' });
+    const snapshots = [];
+    const Battle = game.m.BattleClass;
+    game.m.BattleClass = class ObservedBattle extends Battle {
+      constructor(options) {
+        super(options);
+        snapshots.push({ ids: this.data.bondIds, crash: officialBbMax('Crash.atk_scale'), cap: bbCap('Crash.atk_scale') });
+      }
+    };
+    await accepted(game, { type: 'confirm' });
+    for (let attempt = 0; attempt < 24 && state.phase !== 'COMBAT'; attempt++) {
+      state = await game.wait();
+      const draft = state.actions.find(action => action.t === 'g.band');
+      if (draft) await accepted(game, { type: 'band', bandId: 'band_amiya' });
+      if (state.actions.some(action => action.t === 'g.diyBring')) await accepted(game, { type: 'diyBring', slots: [] });
+      if (state.phase === 'PREP' && state.can_act) await accepted(game, { type: 'ready' });
+    }
+    assert.equal(state.phase, 'COMBAT');
+    assert(snapshots.length > 0);
+    return snapshots.at(-1);
+  };
+  const first = await enterBattle(regulation, 'act3autochess@V3_1');
+  const standard = await enterBattle(covenant, 'act2autochess');
+  const again = await enterBattle(regulation, 'act3autochess@V3_1');
+  for (const snapshot of [first, again]) {
+    assert.equal(snapshot.ids.length, 26);
+    assert(!snapshot.ids.includes('lateranoShip'));
+    assert.equal(snapshot.crash, 800);
+    assert(snapshot.cap >= 8000);
+  }
+  assert(standard.ids.includes('lateranoShip'));
+  assert.equal(standard.crash, null);
+  assert.equal(standard.cap, 64);
+});
+
+test('规程 Solo NORMAL and HARD open the corresponding native ladder modes', async t => {
+  const game = await create(t);
+  for (const [difficulty, modeId] of [['NORMAL', 'mode_single_5'], ['HARD', 'mode_single_9']]) {
+    const state = await game.reset({ seed: 1, version: 'act3autochess@V3_1', difficulty });
+    assert.equal(state.rules, '3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa');
+    assert.equal(state.season, 'act3autochess');
+    assert.equal(state.version, 'act3autochess@V3_1');
+    assert.equal(state.public.modeId, modeId);
+    assert.equal(state.public.difficulty, difficulty);
+    assert.equal(state.phase, 'INFO_CHECK');
+  }
+  const fast = await game.reset({ seed: 1, version: 'act3autochess@V3_1', modeId: 'mode_single_funny' });
+  assert.equal(fast.public.modeId, 'mode_single_funny');
+  assert.equal(fast.public.difficulty, 'FUNNY');
+  assert.equal(fast.phase, 'INFO_CHECK');
+});
+
+test('规程 requires manual DIY confirmation and separates equipment from operators', async t => {
+  const game = await create(t);
+  await game.reset({ seed: 1, version: 'act3autochess@V3_1', difficulty: 'NORMAL' });
+  await accepted(game, { type: 'confirm' });
+  await game.wait();
+  await accepted(game, { type: 'band', bandId: 'band_amiya' });
+  const custom = await game.wait();
+  assert.equal(custom.phase, 'CUSTOM_CHECK');
+  assert.equal(custom.can_act, true);
+  assert.deepEqual(custom.actions.find(action => action.t === 'g.diyBring').targets.slots, []);
+  assert.deepEqual(await game.wait(), custom);
+  await accepted(game, { type: 'diyBring', slots: [] });
+  const prep = await game.wait();
+  assert.equal(prep.phase, 'PREP');
+  assert.equal(prep.own.funds, 4);
+  const equipped = (await accepted(game, { type: 'buy', slot: 3 })).state;
+  assert(equipped.own.hand.every(slot => slot === null));
+  const item = equipped.own.temp.find(slot => slot?.kind === 'item');
+  assert(item);
+  assert.equal(equipped.actions.find(action => action.t === 'g.move').targets.temp.length, 5);
+});
+
+test('Coop DIY confirmation exposes only the learner slots and teammate confirmation status', async t => {
+  const game = await create(t);
+  let state = await game.reset({ seed: 1, version: 'act3autochess@V3_1', mode: 'coop', difficulty: 'NORMAL' });
+  await accepted(game, { type: 'confirm' });
+  for (let attempt = 0; attempt < 24 && state.phase !== 'CUSTOM_CHECK'; attempt++) {
+    state = await game.wait();
+    const draft = state.actions.find(action => action.t === 'g.band');
+    if (draft) await accepted(game, { type: 'band', bandId: draft.targets.bandId[0] });
+  }
+  assert.equal(state.phase, 'CUSTOM_CHECK');
+  assert.deepEqual(state.public.diyCheck.picks, { learner: null });
+  assert.deepEqual(state.public.diyCheck.confirmed, { learner: false, partner1: true, partner2: true, partner3: true });
+  state = (await accepted(game, { type: 'diyBring', slots: [] })).state;
+  assert.deepEqual(state.public.diyCheck.picks, { learner: [] });
+});
+
+test('规程 active command discounts the next equipment purchase once', async t => {
+  const game = await create(t);
+  const opening = await game.reset({ seed: 1, version: 'act3autochess@V3_1', difficulty: 'NORMAL' });
+  assert.deepEqual(opening.actions.find(action => action.t === 'g.bondGroup').targets.idx, [0, 1]);
+  const selected = await accepted(game, { type: 'bondGroup', idx: 1 });
+  assert.equal(selected.state.public.bondChoice.picked, 1);
+  await accepted(game, { type: 'confirm' });
+  await game.wait();
+  await accepted(game, { type: 'band', bandId: 'band_price' });
+  await game.wait();
+  await accepted(game, { type: 'diyBring', slots: [] });
+  const prep = await game.wait();
+  const params = { effectId: 'aceffect_band_73', target: {} };
+  assert.deepEqual(prep.actions.find(action => action.t === 'g.command').targets, { effectId: [params.effectId], target: [{}] });
+  const commanded = (await accepted(game, { type: 'command', ...params })).state;
+  assert.equal(commanded.own.command.usesLeft, 0);
+  assert(!commanded.actions.some(action => action.t === 'g.command'));
+  assert.equal(commanded.own.shop.slots[3].price, 0);
+  assert.equal((await accepted(game, { type: 'buy', slot: 3 })).state.own.funds, prep.own.funds);
+});
+
 test('human briefing, manual band focus/pick and wait at an actionable point', async t => {
   const game = await create(t);
   const initial = await game.reset({ seed: 1 });
@@ -65,6 +225,16 @@ test('human briefing, manual band focus/pick and wait at an actionable point', a
   const picked = await accepted(game, { t: 'g.band', bandId });
   assert.equal(picked.state.own.bandId, bandId);
   assert.equal(picked.state.phase, 'BAND_DRAFT');
+});
+
+test('peek is unavailable when the adapter does not deliver its reply', async t => {
+  const game = await create(t);
+  const before = await game.reset({ mode: 'coop' });
+  const reply = await game.act({ type: 'peek', open: true });
+  assert.equal(reply.accepted, false);
+  assert.equal(reply.result.error, 'UNSUPPORTED_ACTION');
+  assert.deepEqual(reply.state, before);
+  assert(!before.capabilities.includes('g.peek'));
 });
 
 test('rejected, stale and forbidden report intents execute nothing', async t => {

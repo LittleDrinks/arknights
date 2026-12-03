@@ -9,16 +9,80 @@ import readline from 'node:readline';
 import { createGzip } from 'node:zlib';
 import { pipeline } from 'node:stream';
 import { RULES } from './export.mjs';
+import { nativeVersionData } from '../adapter/native-data.mjs';
 import { Collector } from '../collect/server.mjs';
 import { clientBuild } from './client.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const WEB = fileURLToPath(new URL('./web/', import.meta.url));
+const COLLECT_REPLAY = fileURLToPath(new URL('../collect/web/replay.mjs', import.meta.url));
 const mime = { '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8', '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8',
   '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.svg': 'image/svg+xml',
   '.gz': 'application/gzip', '.atlas': 'text/plain', '.skel': 'application/octet-stream',
   '.woff2': 'font/woff2', '.mp3': 'audio/mpeg' };
+
+export function browserSource(url, root, original) {
+  const gameDir = path.join(root, 'game/public');
+  if (url === '/js/main.js') {
+    const source = fs.readFileSync(path.join(gameDir, url), 'utf8');
+    const boot = 'boot().catch((err) => {';
+    if (source.split(boot).length !== 2) throw Error('Pinned browser entry changed');
+    return source.replace(boot, `const launch = new URLSearchParams(location.search).has('replay')
+  ? import('./agentReplay.js').then(module => module.bootReplay()) : boot();
+launch.catch((err) => {`);
+  }
+  if (url === '/js/screens/title.js') {
+    const source = fs.readFileSync(path.join(gameDir, url), 'utf8');
+    const marker = '<${ResourceManagerButton} />';
+    if (source.split(marker).length !== 2) throw Error('Pinned title entry changed');
+    return source.replace(marker, `${marker}
+        <a class="btn btn--ghost btn--sm" href="/?replay=">\${t('轨迹回放')} ↗</a>
+        <a class="btn btn--ghost btn--sm" href="/collect">对局记录 ↗</a>`);
+  }
+  if (url !== '/js/agentReplay.js' && url !== '/collect/replay.mjs') return original;
+  const collection = url === '/collect/replay.mjs';
+  const marker = collection ? "  if(first<0)throw Error('No recorded private view for this seat');" : '    state.episode = episode;';
+  const load = collection
+    ? `${marker}
+  data.setContent(await readReplayData(rows.find(row => row.message?.t === 'm.public')?.message.version));`
+    : `    const replayData = await readReplayData(episode.meta.version ?? meta.version);
+    if (req !== state.request) return;
+    data.setContent(replayData);
+    const recordedRules = episode.meta.commit ?? episode.meta.rules ?? meta.commit ?? meta.rules
+      ?? state.manifest.commit ?? state.manifest.rules;
+    const currentRules = ${JSON.stringify(RULES)};
+    state.rulesWarning = typeof recordedRules === 'string' && recordedRules && recordedRules !== currentRules
+      ? t('旧版规则') + ' ' + recordedRules.slice(0, 7) + ' · ' + t('当前规则') + ' ' + currentRules.slice(0, 7)
+        + ' · ' + t('查看已保存轨迹')
+      : '';
+${marker}`;
+  if (original.split(marker).length !== 2) throw Error('Pinned replay loader changed');
+  let source = original.replace(marker, load);
+  if (!collection) {
+    const status = '  const unavailable = state.loading || !!state.error || !s;';
+    if (source.split(status).length !== 2) throw Error('Pinned replay status changed');
+    source = source.replace(status, `${status}
+  if (!unavailable && state.rulesWarning) {
+    $('status').textContent = state.rulesWarning + ' · ' + $('status').textContent;
+  }`);
+  }
+  return `import { DATA_FILES } from '/js/data.js';
+import { DEFAULT_VERSION, versionById, versionSlug } from '/shared/versions.js';
+async function readReplayData(id = DEFAULT_VERSION) {
+  const version = versionById(id);
+  if (!version) throw new Error('Unsupported replay version');
+  if (id === DEFAULT_VERSION) return null;
+  const names = GAME_FILES.filter(name => name !== 'assets' && name !== 'local');
+  const values = Object.fromEntries(await Promise.all(names.map(async name => {
+    const response = await fetch('/replay-data/' + versionSlug(version) + '/' + (DATA_FILES[name] ?? name + '.json'));
+    if (!response.ok) throw new Error('Missing replay data: ' + name);
+    return [name, await response.json()];
+  })));
+  return { id, values };
+}
+${source}`;
+}
 
 function acceptsGzip(header = '') {
   const entries = String(header).split(',').map(entry => {
@@ -46,7 +110,7 @@ export function parseArgs(args) {
   return options;
 }
 
-export function createPreviewServer({ upstream, root = ROOT, replayDir, webDir = WEB, evaluationsPort, collector }) {
+export function createPreviewServer({ upstream, root = ROOT, replayDir, webDir = WEB, evaluationsPort, collector, version }) {
   root = path.resolve(root);
   const client = clientBuild(root);
   const live = path.join(root, 'results/replays/public/dev');
@@ -55,6 +119,7 @@ export function createPreviewServer({ upstream, root = ROOT, replayDir, webDir =
     ...(replayDir ? [['/dev/', path.resolve(replayDir)]] : []),
     ['/dev/', live], ['/assets/', path.join(root, 'runtime/web/assets')],
     ['/vendor/', path.join(root, 'runtime/web/vendor')], ['/fonts/', path.join(root, 'runtime/web/fonts')],
+    ['/replay-data/', path.join(root, 'game/data/versions')],
     ['/', webDir],
   ];
   const sockets = new Set();
@@ -76,13 +141,26 @@ export function createPreviewServer({ upstream, root = ROOT, replayDir, webDir =
     if (!collector && (pathname === '/collect' || pathname === '/collect/')) {
       res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' }); res.end(); return;
     }
-    if (collector && await collector.http(req, res, pathname)) return;
     if (collector && pathname === '/js/net.js') {
       res.writeHead(200, { 'Content-Type': mime['.js'], 'Cache-Control': 'no-store' });
       res.end(collector.netModule()); return;
     }
+    const browserModule = (collector && pathname === '/collect/replay.mjs') ||
+      (['/js/main.js', '/js/screens/title.js', '/js/agentReplay.js'].includes(pathname) &&
+        fs.existsSync(path.join(root, 'game/public/js/main.js')));
+    if (browserModule && ['GET', 'HEAD'].includes(req.method)) {
+      try {
+        const source = pathname === '/collect/replay.mjs' ? COLLECT_REPLAY : pathname === '/js/agentReplay.js' ? path.join(webDir, pathname) : null;
+        const replay = source ? fs.readFileSync(source, 'utf8') : null;
+        const bytes = Buffer.from(browserSource(pathname, root, replay));
+        res.writeHead(200, { 'Content-Type': mime['.js'], 'Content-Length': bytes.length, 'Cache-Control': 'no-cache' });
+        res.end(req.method === 'HEAD' ? undefined : bytes);
+      } catch { res.writeHead(500); res.end(); }
+      return;
+    }
+    if (collector && await collector.http(req, res, pathname)) return;
     if (pathname === '/healthz' && ['GET', 'HEAD'].includes(req.method)) {
-      const bytes = Buffer.from(JSON.stringify({ arknightsPreview: 1, rules: RULES, root,
+      const bytes = Buffer.from(JSON.stringify({ arknightsPreview: 1, rules: RULES, root, version,
         replayDir: replayDir ? path.resolve(replayDir) : null, overlay: 'external', evaluations: !!evaluationsPort, collect: collector ? { supported: true, automatic: collector.automatic, schema: 'arknights.human-collection.v1', combatMode: 'server', replayMode: 'recorded-events' } : { supported: false } }));
       res.writeHead(200, { 'Content-Type': mime['.json'], 'Content-Length': bytes.length, 'Cache-Control': 'no-store' });
       res.end(req.method === 'HEAD' ? undefined : bytes); return;
@@ -167,7 +245,10 @@ export function createPreviewServer({ upstream, root = ROOT, replayDir, webDir =
   return proxy;
 }
 
-export async function startPreview({ port = 38181, host = '0.0.0.0', replayDir, root = ROOT, evaluations = false } = {}) {
+let captureRunning = false;
+
+export async function startPreview({ port = 38181, host = '0.0.0.0', replayDir, root = ROOT,
+  evaluations = false, version = process.env.ARK_GAME_VERSION } = {}) {
   root = fs.realpathSync(root);
   const game = path.join(root, 'game');
   if (execFileSync('git', ['-C', game, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== RULES) throw Error('Pinned game revision mismatch');
@@ -175,15 +256,34 @@ export async function startPreview({ port = 38181, host = '0.0.0.0', replayDir, 
   if (replayDir) for (const index of ['agent/index.json', 'recordings/index.json'])
     JSON.parse(fs.readFileSync(path.join(replayDir, index), 'utf8'));
   process.env.SP_ASSET_INDEX = '0';
-  const { startServer } = await import(pathToFileURL(path.join(game, 'server/index.js')));
+  const imp = relative => import(pathToFileURL(path.join(game, relative)));
   const quiet = { info() {}, debug() {}, warn() {}, error() {} };
-  const collector = new Collector(root, { automatic: true });
-  const [{ Match }, { Battle }] = await Promise.all([
-    import(pathToFileURL(path.join(game, 'server/match/Match.js'))),
-    import(pathToFileURL(path.join(game, 'server/sim/Battle.js'))),
+  const [{ startServer }, { Match }, { Battle }, versions, nativeData] = await Promise.all([
+    imp('server/index.js'), imp('server/match/Match.js'), imp('server/sim/Battle.js'),
+    imp('shared/versions.js'), nativeVersionData(game, quiet),
   ]);
-  const upstream = await startServer({ port: 0, host: '127.0.0.1', quiet: true, log: quiet, assetIndex: false, studio: false,
-    MatchClass: collector.matchClass(Match, Battle) });
+  version ??= versions.DEFAULT_VERSION;
+  if (!versions.versionById(version)) throw Error('Unsupported preview version');
+  if (captureRunning) throw Error('Only one capture server can run in each Node process');
+  const collector = new Collector(root, { automatic: true });
+  let restoreVersionData;
+  const restoreData = () => {
+    restoreVersionData?.();
+    captureRunning = false;
+  };
+  let upstream;
+  captureRunning = true;
+  try {
+    upstream = await startServer({ port: 0, host: '127.0.0.1', quiet: true, log: quiet, assetIndex: false, studio: false,
+      versions: { enabled: [version], default: version }, MatchClass: collector.matchClass(nativeData.matchClass(Match), Battle) });
+    restoreVersionData = nativeData.bindVersionData(nativeData.getVersionData(version));
+    if (version !== versions.DEFAULT_VERSION) upstream.lobby.versionHosts = null;
+  } catch (error) {
+    collector.close();
+    try { await upstream?.close(); } finally { restoreData(); }
+    throw error;
+  }
+  const closeUpstream = () => upstream.close().finally(restoreData);
   const python = process.env.ARK_DASHBOARD_PYTHON || 'python3';
   const queue = evaluations ? spawn(python, ['-m', 'arknights.evaluate.dashboard', 'serve', '--root', root], {
     cwd: root, env: { ...process.env, PYTHONPATH: root }, stdio: ['ignore', 'pipe', 'inherit'],
@@ -210,24 +310,25 @@ export async function startPreview({ port = 38181, host = '0.0.0.0', replayDir, 
         } catch (e) { reject(e); }
       });
     });
-  } catch (error) { await stopQueue(); await upstream.close(); throw error; }
-  const proxy = createPreviewServer({ upstream, root, replayDir, evaluationsPort, collector });
+  } catch (error) { collector.close(); await stopQueue(); await closeUpstream(); throw error; }
+  let proxy;
   try {
+    proxy = createPreviewServer({ upstream, root, replayDir, evaluationsPort, collector, version });
     await new Promise((resolve, reject) => { proxy.once('error', reject); proxy.listen(port, host, resolve); });
-  } catch (error) { proxy.destroyConnections(); await stopQueue(); await upstream.close(); throw error; }
+  } catch (error) { collector.close(); proxy?.destroyConnections(); await stopQueue(); await closeUpstream(); throw error; }
   let closing;
   const close = () => closing ||= (async () => {
     const stopped = new Promise(resolve => proxy.close(resolve));
     collector.close(); proxy.destroyConnections(); proxy.closeAllConnections();
-    await Promise.all([stopped, upstream.close(), stopQueue()]);
+    await Promise.all([stopped, closeUpstream(), stopQueue()]);
   })();
-  return { server: proxy, port: proxy.address().port, host, root, rules: RULES, close };
+  return { server: proxy, port: proxy.address().port, host, root, rules: RULES, version, close };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const preview = await startPreview(parseArgs(process.argv.slice(2)));
   console.log(JSON.stringify({ arknightsPreview: 1, port: preview.port, host: preview.host,
-    rules: RULES, root: preview.root, replayIndex: '/dev/agent/index.json' }));
+    rules: RULES, root: preview.root, version: preview.version, replayIndex: '/dev/agent/index.json' }));
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => preview.close().then(() => process.exit(0), error => {
     console.error(error); process.exit(1);
   }));

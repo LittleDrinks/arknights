@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -22,7 +23,16 @@ import uuid
 from .process import run_command
 
 
-RULES_COMMIT = '6ab2468279e926d107788f63d7fe219b85f67b4a'
+RULES_COMMIT = '3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa'
+LEGACY_RULES_COMMIT = '6ab2468279e926d107788f63d7fe219b85f67b4a'
+LEGACY_VERSION = 'act2autochess'
+ARCHIVED_VERSION_DIRS = {
+    'act1autochess': 'versions/act1autochess/',
+    'act1autochess@V1_1': 'versions/act1autochess-v1_1/',
+    'act2autochess': '',
+    'act2autochess@V2_1': 'versions/act2autochess-v2_1/',
+    'act3autochess@V3_1': 'versions/act3autochess-v3_1/',
+}
 SCHEMA = 'arknights/evaluation-v2'
 LEGACY_SCHEMA = 'arknights/evaluation-v1'
 
@@ -191,8 +201,38 @@ def _json_lines(path):
             yield value
 
 
+def _planned_version(spec):
+    commit = spec['identity']['rules']['commit']
+    if 'version' not in spec and commit == LEGACY_RULES_COMMIT:
+        return None
+    version = spec.get('version')
+    if not isinstance(version, str) or not version:
+        raise ValueError('Run specification lacks a concrete version')
+    if commit == LEGACY_RULES_COMMIT:
+        valid_versions = (LEGACY_VERSION,)
+    elif commit == RULES_COMMIT:
+        valid_versions = ARCHIVED_VERSION_DIRS
+    else:
+        raise ValueError('Unsupported archived rules commit')
+    if version not in valid_versions:
+        raise ValueError('Invalid official version ID for archived rules')
+    return version
+
+
+def _matches_version(record, version):
+    if not isinstance(record, dict):
+        return False
+    if version is None:
+        return record.get('season') == LEGACY_VERSION and record.get('version', LEGACY_VERSION) == LEGACY_VERSION
+    season = version.partition('@')[0]
+    return record.get('version') == version and record.get('season') == season
+
+
 def validate_case(directory, case, spec, *, result=None):
     """Check independent raw inventory and terminal, not just a worker assertion."""
+    version = _planned_version(spec)
+    rules_commit = spec['identity']['rules']['commit']
+    version_dir = ARCHIVED_VERSION_DIRS[version or LEGACY_VERSION]
     if result is None:
         result = _json(directory / 'result.json')
     if result.get('status') != 'complete' or result.get('id') != case['id']:
@@ -219,14 +259,35 @@ def validate_case(directory, case, spec, *, result=None):
         request = item.get('request')
         if not isinstance(request, dict):
             raise ValueError('Missing saved request')
+        command = request.get('cmd')
         if count == 1:
             expected = {'cmd': 'reset', 'seed': case['seed'], 'mode': spec['mode'],
                         'difficulty': spec['difficulty'], 'partners': case['partner']}
+            if version is not None:
+                expected['version'] = version
+            elif request.get('version', LEGACY_VERSION) != LEGACY_VERSION:
+                raise ValueError('Reset version differs from legacy season')
             if any(request.get(key) != value for key, value in expected.items()):
                 raise ValueError('Reset request differs from planned case')
         response = next(responses, None)
         if response is None or response.get('ok') is not True:
             raise ValueError('Missing or failed raw response')
+        if 'state' in response or command in ('reset', 'observe', 'act', 'wait'):
+            observed = response.get('state')
+            if not _matches_version(observed, version):
+                raise ValueError('Raw state version or season differs from plan')
+            if observed.get('rules') != rules_commit:
+                raise ValueError('Raw state rules differ from planned rules')
+        if command == 'lookup':
+            lookup = response.get('result')
+            if not _matches_version(lookup, version):
+                raise ValueError('Lookup result version or season differs from plan')
+            query = request.get('query')
+            kind = query.get('kind') if isinstance(query, dict) else None
+            if kind not in ('chess', 'items', 'bonds', 'bands', 'garrisons', 'bosses'):
+                raise ValueError('Unexpected lookup kind in saved request')
+            if lookup.get('kind') != kind or lookup.get('source') != f'game/data/{version_dir}{kind}.json@{rules_commit}':
+                raise ValueError('Lookup result source differs from planned version and rules')
         if 'state' in response:
             last_state = response['state']
     extra = next(responses, None)
@@ -273,6 +334,23 @@ def _plan(seeds, partners):
                 ((partner, seed) for partner in partners for seed in seeds), 1)]
 
 
+def _resolve_version(root, version):
+    if version is None:
+        version = os.environ.get('ARK_GAME_VERSION')
+    registry = _safe_path(root / 'game' / 'shared' / 'versions.js')
+    result = subprocess.run(
+        [shutil.which('node') or 'node', '--input-type=module', '-e',
+         'const { DEFAULT_VERSION, VERSIONS } = await import(process.argv[1]);'
+         'console.log(JSON.stringify([DEFAULT_VERSION, VERSIONS.map(entry => entry.id)]));',
+         registry.as_uri()],
+        env={}, capture_output=True, text=True, timeout=15, check=True)
+    default, versions = json.loads(result.stdout)
+    version = default if version is None else version
+    if not isinstance(version, str) or version not in versions:
+        raise ValueError('Invalid official version ID')
+    return version
+
+
 def _perform(root, path, case, spec, cancel, started=None):
     directory = _safe_path(path / case['id'])
     directory.mkdir(exist_ok=False)
@@ -280,6 +358,7 @@ def _perform(root, path, case, spec, cancel, started=None):
     try:
         check_identity(root, spec['identity'])
         environment = dict(os.environ)
+        environment['ARK_GAME_VERSION'] = spec['version']
         environment['PYTHONDONTWRITEBYTECODE'] = '1'
         # An unused cache prefix plus -B also prevents importing stale dependency
         # bytecode from an existing __pycache__ in the shared checkout.
@@ -334,7 +413,7 @@ def _summary(rows, status, guard_error=None, *, schema=SCHEMA):
 
 def evaluate(script, *, root=None, seeds=tuple(range(1, 17)), mode='coop',
              difficulty='ABYSS', partners=('original',), timeout=120,
-             workers=1, max_requests=4096, _created=None, _started=None):
+             workers=1, max_requests=4096, version=None, _created=None, _started=None):
     """Run each partner/seed once in its own Python subprocess, with no retries.
 
     Every planned case is in the denominator. Technical failures remain distinct
@@ -355,6 +434,7 @@ def evaluate(script, *, root=None, seeds=tuple(range(1, 17)), mode='coop',
     if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('timeout must be finite and positive')
     identity = _identity(root, script)
+    version = _resolve_version(root, version)
     runs = _safe_path(root / 'results' / 'runs')
     runs.mkdir(parents=True, exist_ok=True)
     name = re.sub(r'[^A-Za-z0-9_-]', '-', script.stem)[:64] or 'strategy'
@@ -362,7 +442,8 @@ def evaluate(script, *, root=None, seeds=tuple(range(1, 17)), mode='coop',
     path = runs / f'{name}-{stamp}-{uuid.uuid4().hex[:12]}'
     path.mkdir(exist_ok=False)
     spec = {'schema': SCHEMA, 'run': path.name, 'root': str(root), 'script': str(script),
-            'mode': mode, 'difficulty': difficulty, 'timeout': timeout, 'workers': workers,
+            'mode': mode, 'difficulty': difficulty, 'version': version,
+            'timeout': timeout, 'workers': workers,
             'max_requests': max_requests, 'cases': cases, 'identity': identity,
             'trust': 'trusted research code; subprocess isolation is not a sandbox',
             'resume': False}
@@ -448,6 +529,7 @@ def verify_run(path):
     schema = spec.get('schema')
     if spec.get('identity') != identity or schema != seal['schema']:
         raise ValueError('Run identity/specification mismatch')
+    _planned_version(spec)
     if summary.get('guardError') or manifest.get('guardError'):
         raise ValueError('Evaluation end guards failed; run cannot be replayed')
     rows = summary['games']

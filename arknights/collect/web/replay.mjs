@@ -69,7 +69,7 @@ function tick(at){const dt=Math.min(.15,(at-(lastAt||at))/1000);lastAt=at;
 try {
   installDeviceSupport();await initLang();await data.loadAll(...GAME_FILES,'assets','local');settingsStore.set({...settingsStore.get(),quality:'medium',officialFx:'off'});
   net.request=()=>Promise.reject(new NetError('REPLAY_READ_ONLY','回放中无法操作'));net.connect=()=>{};net.status='online';
-  rows=await json(`timeline?match=${matchId}&seat=${seat}`);let havePublic=false,havePrivate=false; const first=rows.findIndex(r=>{havePublic ||= r.message?.t==='m.public';havePrivate ||= r.message?.t==='m.private';return havePublic&&havePrivate;});
+  rows=await json(`timeline?match=${matchId}&seat=${seat}&state=decoded`);let havePublic=false,havePrivate=false; const first=rows.findIndex(r=>{havePublic ||= r.message?.t==='m.public';havePrivate ||= r.message?.t==='m.private';return havePublic&&havePrivate;});
   if(first<0)throw Error('No recorded private view for this seat');
   store.set({connection:{status:'online',ping:0,everOnline:true},session:{entered:true},room:{code:'COLLECT',inMatch:true,mode:'coop',spectators:[],seats:[]},ui:{pendingJoin:null,restoring:false,buildStale:false}});
   let phase=null;const firstField=rows.findIndex(r=>{if(r.message?.t==='m.public')phase=r.message.phase;

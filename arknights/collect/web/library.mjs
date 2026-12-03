@@ -22,7 +22,7 @@ const actionText = m => ({ 'g.buy': '购买', 'g.sell': '出售', 'g.refresh': '
   'g.freeze': '冻结商店' }[m.t] || m.t);
 async function show(id, match, seat) {
   selection = { id, matchId: match.id, seat };
-  const rows = await api(id, `/timeline?match=${match.id}&seat=${seat}`);
+  const rows = await api(id, `/timeline?match=${match.id}&seat=${seat}&state=decoded`);
   $('detail').hidden = false; $('heading').textContent = `${match.roomCode} · 第${match.matchNo}局 · 席位 ${seat + 1}`;
   $('replay').href = replayUrl(id, match.id, seat);
   $('start').replaceChildren(); $('end').replaceChildren();

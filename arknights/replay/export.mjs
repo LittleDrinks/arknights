@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-export const RULES = '6ab2468279e926d107788f63d7fe219b85f67b4a';
+import { DEFAULT_VERSION } from '../../game/shared/versions.js';
+import { RULES } from '../adapter/backend.mjs';
+export { RULES };
 export const SCHEMA = 'arknights.bot-transitions.v1';
 export const DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
 export const DEFAULT_PROFILE = Object.freeze({ kind: 'generic-evaluation', label: 'Evaluation',
@@ -97,12 +99,25 @@ export function mergeIndexes(existingAgent, existingRecordings, addedAgent, adde
     }
     return copy([...oldRows, ...newRows]);
   };
-  const episodes = append(existingAgent.episodes, addedAgent.episodes, 'id');
+  const indexedEpisodes = index => index.episodes.map(episode => {
+    const commit = episode.commit || episode.rules || index.commit || index.rules;
+    return { ...episode, ...(commit ? { commit } : {}),
+      version: episode.version || index.version || DEFAULT_VERSION };
+  });
+  const episodes = append(indexedEpisodes(existingAgent), indexedEpisodes(addedAgent), 'id');
   const recordings = append(existingRecordings, addedRecordings, 'name');
   for (const ep of episodes) for (const b of ep.battles || [])
     assert(recordings.some(r => r.name === b.name && r.file === b.file), `Missing recording: ${b.name}`);
-  return { agent: { ...copy(existingAgent), episodes, totalSteps: episodes.reduce((n, e) => n + e.steps, 0),
-    totalBytes: episodes.reduce((n, e) => n + (e.bytes || 0), 0) }, recordings };
+  const agent = { ...copy(existingAgent), episodes, totalSteps: episodes.reduce((sum, episode) => sum + episode.steps, 0),
+    totalBytes: episodes.reduce((sum, episode) => sum + (episode.bytes || 0), 0) };
+  for (const [key, episodeKey] of [['commit', 'commit'], ['rules', 'commit'], ['version', 'version']]) {
+    if (!Object.hasOwn(existingAgent, key) && !Object.hasOwn(addedAgent, key)) continue;
+    const values = new Set(episodes.map(episode => episode[episodeKey]));
+    const [value] = values;
+    if (values.size === 1 && value != null) agent[key] = value;
+    else delete agent[key];
+  }
+  return { agent, recordings };
 }
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -132,6 +147,7 @@ export function bundle({ id, state, recorder, recordings = recorder.battles, pro
   for (const e of recorder.events) actions[e.action.t] = (actions[e.action.t] || 0) + 1;
   const base = { config: `${episode.mode ?? state.mode ?? recorder.match?.mode ?? 'evaluation'}:${episode.difficulty ?? state.difficulty ?? recorder.match?.difficulty ?? ''}`,
     seed: episode.seed ?? state.seed ?? recorder.match?.seed, players: seats.length, commit: RULES,
+    version: state.version ?? recorder.match?.version ?? 'act2autochess',
     source: selected.kind, schema: SCHEMA, rehearsal: 0,
     observation_scope: 'all-seat-private-offline-terminal-replay-only', provenance,
     note: selected.note, victory: state.victory ?? summary?.victory,

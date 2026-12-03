@@ -6,11 +6,12 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
+import { nativeVersionData } from './native-data.mjs';
 
-export const RULES = '6ab2468279e926d107788f63d7fe219b85f67b4a';
-const SEASON = 'act2autochess';
+export const RULES = '3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa';
 const LEARNER = 'learner';
 const quiet = { info() {}, debug() {}, warn() {}, error() {} };
+const UNSUPPORTED_ACTIONS = new Set(['g.peek']);
 const copy = value => JSON.parse(JSON.stringify(value));
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.getPrototypeOf(value) === Object.prototype;
@@ -19,7 +20,7 @@ const normalizeText = value => String(value).normalize('NFKC').toLowerCase();
 const PUBLIC_KEYS = ['t', 'phase', 'round', 'lastRound', 'deadline', 'serverNow', 'modeId', 'difficulty',
   'stageId', 'setupRevision', 'rerollVote', 'factions', 'disabledBonds', 'drawnDisabledBonds', 'bannedChess',
   'bossId', 'bossRound', 'hiddenRound', 'bossPairs', 'spRound', 'combatMode', 'paused', 'players', 'fields',
-  'teamLp', 'overtimeAt', 'bossHp', 'draft', 'sp', 'unite', 'uniteResult'];
+  'teamLp', 'overtimeAt', 'bossHp', 'draft', 'sp', 'unite', 'uniteResult', 'bondDraw', 'bondChoice', 'diyCheck'];
 const PREVIEW_KEYS = ['enemyKey', 'count', 'gate', 't', 'fly', 'elite', 'boss', 'source', 'tag', 'start'];
 // Only published text and identifiers: never raw records, blackboards, params, formulas or stat tables.
 const TEXT_KEYS = new Set(['name', 'appellation', 'desc', 'description', 'text', 'effectName', 'unlockDesc',
@@ -72,13 +73,17 @@ export class PlayerGame {
     if (git(['rev-parse', 'HEAD']) !== RULES) throw new Error('Rule revision mismatch');
     if (git(['status', '--porcelain', '--untracked-files=all'])) throw new Error('Game checkout must be pristine');
     const imp = relative => import(pathToFileURL(path.join(gameRoot, relative)).href);
-    const [{ Match }, { VirtualScheduler }, { getData }, protocol, constants, bot, { Battle }] = await Promise.all([
-      imp('server/match/Match.js'), imp('server/match/scheduler.js'), imp('server/data.js'),
+    const [{ Match }, { VirtualScheduler }, protocol, constants, bot, { Battle }, versions, nativeData] = await Promise.all([
+      imp('server/match/Match.js'), imp('server/match/scheduler.js'),
       imp('shared/protocol.js'), imp('shared/constants.js'), imp('server/match/bot.js'), imp('server/sim/Battle.js'),
+      imp('shared/versions.js'), nativeVersionData(gameRoot, quiet),
     ]);
-    const data = getData({ log: quiet });
-    if (!Object.keys(data.chess ?? {}).length) throw new Error('Game data unavailable');
-    return new PlayerGame({ Match, VirtualScheduler, data, protocol, constants, bot, Battle,
+    const withVersionData = (data, run) => {
+      const restore = nativeData.bindVersionData(data);
+      try { return run(); } finally { restore(); }
+    };
+    return new PlayerGame({ Match: nativeData.matchClass(Match), VirtualScheduler,
+      getVersionData: nativeData.getVersionData, withVersionData, versions, protocol, constants, bot, Battle,
       record, recordDir, frameEvery, maxBytes });
   }
 
@@ -93,13 +98,29 @@ export class PlayerGame {
 
   async reset(options = {}) {
     if (!plain(options)) throw new Error('reset options must be an object');
-    const { seed = 1, mode = 'solo', difficulty = 'ABYSS', partners = 'original' } = options;
+    const { seed = 1, mode = 'solo', difficulty: requestedDifficulty, modeId: requestedMode, partners = 'original' } = options;
+    const { DEFAULT_VERSION, versionById, officialModeId } = this.versions;
+    const version = versionById(options.version ?? DEFAULT_VERSION);
     if (!Number.isInteger(seed) || seed < 1 || seed > 0xffffffff) throw new Error('seed must be uint32 in 1..4294967295');
     if (!['solo', 'coop'].includes(mode)) throw new Error('mode must be solo or coop');
-    if (!this.constants.DIFFICULTIES.includes(difficulty)) throw new Error('Unsupported difficulty');
+    if (requestedDifficulty !== undefined && !this.constants.DIFFICULTIES.includes(requestedDifficulty)) {
+      throw new Error('Unsupported difficulty');
+    }
     if (!['original', 'mixed', 'weak'].includes(partners)) throw new Error('Unsupported partners');
     if (options.record !== undefined && typeof options.record !== 'boolean') throw new Error('record must be boolean');
-    const { protocol: p, data } = this;
+    if (!version?.roomModes.includes(mode)) throw new Error('Unsupported version or room mode');
+    const data = this.getVersionData(version.id);
+    if (!Object.keys(data.chess ?? {}).length) throw new Error('Game data unavailable');
+    const modeId = officialModeId(data.config, mode, requestedMode ?? requestedDifficulty ?? 'ABYSS');
+    if (!modeId || requestedMode !== undefined && requestedMode !== modeId) {
+      throw new Error('Unsupported mode for this version and difficulty');
+    }
+    const nativeDifficulty = data.config.modes[modeId].difficulty;
+    const difficulty = nativeDifficulty === 'FAST' ? 'FUNNY' : nativeDifficulty;
+    if (requestedDifficulty !== undefined && requestedDifficulty !== difficulty) {
+      throw new Error('Unsupported mode for this version and difficulty');
+    }
+    const p = this.protocol;
     const entries = options.loadout?.entries ?? options.loadout ?? {};
     const ops = options.ops ?? options.loadout?.ops;
     const notOwned = options.ownership?.notOwned ?? options.ownership ?? [];
@@ -113,14 +134,24 @@ export class PlayerGame {
     check(p.checkLoadout(entries, id => data.chess[id] ?? null));
     const ids = p.cultivationCharIds(data.chess, data.backups);
     check(p.checkLoadoutOps(ops, id => ids.has(id), id => p.charPotentialChanges(data, id)));
+    const Recorder = options.record ?? this.record ? (await import('../replay/recorder.mjs')).Recorder : null;
     await this.close();
+    return this.withVersionData(data, () => this.#start({
+      data, version, modeId, mode, difficulty, seed, partners, entries, ops, notOwned, diy, Recorder,
+    }));
+  }
+
+  #start({ data, version, modeId, mode, difficulty, seed, partners, entries, ops, notOwned, diy, Recorder }) {
+    this.data = data;
+    this.version = version;
     this.summary = null;
     this.revision++;
     this.events = [];
     this.finishedRecording = null;
     this.recorder = null;
     this.sched = new this.VirtualScheduler({ start: 0, instantCombat: false, onError() {} });
-    this.m = new this.Match({ roomCode: 'PLAYER', seed, mode, difficulty, data, scheduler: this.sched,
+    this.m = new this.Match({ roomCode: 'PLAYER', seed, mode, difficulty, modeId, version: version.id,
+      data, scheduler: this.sched,
       clientCombat: false, botRehearsal: 0, botRehearsalDelegate: false,
       seats: Array.from({ length: mode === 'solo' ? 1 : 4 }, (_, seat) => ({ seat,
         playerId: seat ? `partner${seat}` : LEARNER, name: seat ? `Partner ${seat}` : 'Learner',
@@ -133,14 +164,13 @@ export class PlayerGame {
     this.ps = this.m.players.get(LEARNER);
     try {
       this.installPartners(partners);
-      if (options.record ?? this.record) {
-        const { Recorder } = await import('../replay/recorder.mjs');
+      if (Recorder) {
         // Artifact identity never enters a Match option or an online observation.
         const basename = this.recordDir ? path.basename(path.resolve(this.recordDir)) : 'player';
         const prefix = basename.replace(/[^A-Za-z0-9_-]/g, '_').replace(/^[^A-Za-z0-9]+/, '').slice(0, 80) || 'player';
         this.recorder = new Recorder({ id: `${prefix}-${randomUUID()}`, recordDir: this.recordDir,
           frameEvery: this.frameEvery, ...(this.maxBytes === undefined ? {} : { maxBytes: this.maxBytes }) });
-        await this.recorder.attach(this.m, this.Battle);
+        this.recorder.attach(this.m, this.Battle);
       }
       this.m.start();
       this.checkEngine();
@@ -164,6 +194,7 @@ export class PlayerGame {
       const round = m.round;
       m.later(m.scaled(90 + i * 30), () => {
         if (m.phase !== 'PREP' || m.round !== round || !ps.alive || ps.ready) return;
+        ps.autoPickCommands();
         m.autoPickPersonalChoice(ps, 'bot');
         const saver = ps.seat === 2;
         let own = ps.privateView();
@@ -179,6 +210,7 @@ export class PlayerGame {
           if (!result?.ok) throw new Error(`Partner buy rejected: ${result?.error}`);
         }
         this.bot.arrange(m, ps);
+        ps.autoPickCommands();
         m.autoPickPersonalChoice(ps, 'bot');
         ps.resolveTemp();
         check(ps.setReady(true));
@@ -211,6 +243,10 @@ export class PlayerGame {
 
   observe() {
     this.requireMatch();
+    return this.withVersionData(this.data, () => this.#observe());
+  }
+
+  #observe() {
     const own = copy(this.ps.privateView());
     // Public terrain geometry, including this player's current field/terrain changes.
     // Build from the native map without probing actions or mutating the player's legality cache.
@@ -221,9 +257,15 @@ export class PlayerGame {
     }) };
     own.nextEnemies = own.nextEnemies.map(v => pick(v, PREVIEW_KEYS));
     const pub = pick(this.m.publicView(), PUBLIC_KEYS);
+    if (pub.diyCheck) {
+      const { limits, picks, untimed } = pub.diyCheck;
+      pub.diyCheck = { limits, untimed, picks: { [LEARNER]: picks[LEARNER] },
+        confirmed: Object.fromEntries(Object.entries(picks).map(([playerId, slots]) => [playerId, slots !== null])) };
+    }
     const terminal = !!this.m.ended;
     const actions = terminal ? [] : this.descriptors(own, pub);
-    return withoutSecrets(copy({ apiVersion: 1, rules: RULES, season: SEASON, revision: this.revision,
+    return withoutSecrets(copy({ apiVersion: 1, rules: RULES, season: this.version.season,
+      version: this.version.id, revision: this.revision,
       phase: pub.phase, round: pub.round, terminal, can_act: this.decision(own, pub), own, public: pub, actions,
       outcome: terminal && this.summary ? {
         team: pick(this.summary, ['victory', 'roundsPassed', 'hiddenReached', 'hiddenCleared', 'reason', 'teamLp']),
@@ -231,7 +273,7 @@ export class PlayerGame {
         summary: this.summary,
       } : null,
       clock: { mode: 'virtual', now: this.sched.now() },
-      capabilities: [...Object.keys(this.protocol.C2S).filter(t => t.startsWith('g.')),
+      capabilities: [...Object.keys(this.protocol.C2S).filter(t => t.startsWith('g.') && !UNSUPPORTED_ACTIONS.has(t)),
         'room.loadout', 'room.rerollSetup', 'room.cancelReroll', 'lookup', 'recording'],
     }));
   }
@@ -242,6 +284,7 @@ export class PlayerGame {
     if (own.personalChoice) return true;
     if (pub.phase === 'INFO_CHECK') return !pub.players.find(p => p.playerId === LEARNER)?.ready;
     if (pub.phase === 'BAND_DRAFT') return pub.draft?.turn === LEARNER && !pub.draft.picks[LEARNER];
+    if (pub.phase === 'CUSTOM_CHECK') return own.diyBring === null;
     if (pub.phase === 'SP_DRAFT') return pub.sp?.turn === LEARNER && pub.sp.picks[LEARNER] == null;
     return pub.phase === 'PREP' && !own.ready;
   }
@@ -262,6 +305,11 @@ export class PlayerGame {
     if (pub.modeId.startsWith('mode_single_')) add('g.pause', { on: 'boolean' }, {}, 'on:true requires a live solo combat; on:false resumes');
     if (pub.phase === 'INFO_CHECK') {
       add('g.infoReady', { setupRevision: 'integer' }, { setupRevision: [pub.setupRevision] });
+      if (pub.bondChoice && !pub.players.find(p => p.playerId === LEARNER)?.ready) {
+        add('g.bondGroup', { idx: 'enum', setupRevision: 'integer' }, {
+          idx: pub.bondChoice.groups.map((_, idx) => idx), setupRevision: [pub.setupRevision],
+        });
+      }
       add('room.loadout', { entries: 'operator skill/module map', ops: 'optional potential/cultivate map' });
       add('room.rerollSetup', { setupRevision: 'integer' }, { setupRevision: [pub.setupRevision] });
       if (pub.rerollVote) {
@@ -277,6 +325,11 @@ export class PlayerGame {
         if (!pub.modeId.startsWith('mode_single_') && pub.draft.skipsLeft[LEARNER] > 0) add('g.bandSkip');
       }
     }
+    if (pub.phase === 'CUSTOM_CHECK' && own.diyBring === null) {
+      add('g.diyBring', { slots: 'list of slot ids' }, {
+        slots: Object.keys(own.diy).filter(id => !own.diyBanned.includes(id)), limits: pub.diyCheck.limits,
+      });
+    }
     if (own.alive && ['ROUND_START', 'SP_DRAFT', 'PREP'].includes(pub.phase)) add('g.unitStats', { seq: 'optional integer' });
     if (own.personalChoice) add('g.choice', { idx: 'enum', choiceId: 'id' }, {
       idx: own.personalChoice.cards.map((_, i) => i), choiceId: [own.personalChoice.id] });
@@ -285,18 +338,32 @@ export class PlayerGame {
     if (!own.alive || pub.phase !== 'PREP') return out;
     add('g.ready', { ready: 'boolean' }, { ready: own.canReady ? [false, true] : [false] });
     if (own.ready) return out;
+    if (own.commandDraft) add('g.commandChoice', { choiceId: 'enum', idx: 'enum' }, {
+      choiceId: [own.commandDraft.id], idx: own.commandDraft.cards.map((_, idx) => idx),
+    });
+    if (own.command?.usable && own.command.targets.length) {
+      add('g.command', { effectId: 'enum', target: 'enum' }, {
+        effectId: [own.command.effectId], target: own.command.targets,
+      });
+    }
     const pieces = [...own.board, ...own.hand, ...own.temp].filter(Boolean);
     const chess = pieces.filter(p => p.kind === 'chess');
     const items = pieces.filter(p => p.kind === 'item');
     const allItems = [...items, ...chess.flatMap(p => p.items)];
-    if (own.hand.includes(null)) add('g.buy', { slot: 'enum' }, { slot: own.shop.slots
-      .map((s, slot) => s && !s.sold && s.price <= own.funds ? slot : null).filter(i => i !== null) });
+    const equipmentArea = this.data.config.version?.rules?.equipHand === true;
+    const buySlots = own.shop.slots.flatMap((offer, slot) => {
+      const area = equipmentArea && offer?.kind === 'item' ? own.temp : own.hand;
+      return offer && !offer.sold && offer.price <= own.funds && area.includes(null) ? [slot] : [];
+    });
+    if (buySlots.length || own.hand.includes(null)) add('g.buy', { slot: 'enum' }, { slot: buySlots });
     add('g.freeze');
     if (own.funds >= own.shop.refreshPrice) add('g.refresh');
     if (own.shop.level < own.shop.maxLevel && own.funds >= own.shop.upgradePrice) add('g.levelUp');
     if (chess.length) add('g.sell', { uid: 'enum' }, { uid: chess.map(p => p.uid) });
-    if (pieces.length) add('g.move', { uid: 'enum', to: '{area:board,row,col} or {area:hand,idx}', dir: 'optional enum' }, {
+    const moveTarget = '{area:board,row,col} or {area:hand,idx}' + (equipmentArea ? ' or {area:temp,idx}' : '');
+    if (pieces.length) add('g.move', { uid: 'enum', to: moveTarget, dir: 'optional enum' }, {
       uid: pieces.map(p => p.uid), dir: this.protocol.DIRS, hand: own.hand.map((_, idx) => idx),
+      ...(equipmentArea ? { temp: own.temp.map((_, idx) => idx) } : {}),
       board: { rows: [this.constants.GEO.FIELD.r0, this.constants.GEO.FIELD.r1],
         cols: [this.constants.GEO.FIELD.c0, this.constants.GEO.FIELD.c1] },
     }, 'Parameter domains only: upstream checks terrain, deploy cap, tokens, occupancy and swaps');
@@ -320,13 +387,14 @@ export class PlayerGame {
     const raw = action.t ?? action.type;
     if (typeof raw !== 'string') return { error: 'BAD_MSG', detail: 'action requires type or t' };
     const t = ALIASES[raw] ?? (raw.includes('.') ? raw : `g.${raw}`);
+    if (UNSUPPORTED_ACTIONS.has(t)) return { error: 'UNSUPPORTED_ACTION' };
     if (!t.startsWith('g.') && !['room.loadout', 'room.rerollSetup', 'room.cancelReroll', 'room.ownership', 'room.diy'].includes(t)) {
       return { error: 'BAD_MSG', detail: 'Only player intents are accepted' };
     }
     const msg = { ...action, t };
     delete msg.type;
     delete msg.revision;
-    if (t === 'g.infoReady' || t === 'room.rerollSetup') msg.setupRevision ??= this.m.setupRevision;
+    if (['g.infoReady', 'g.bondGroup', 'room.rerollSetup'].includes(t)) msg.setupRevision ??= this.m.setupRevision;
     if (t === 'g.ready') msg.ready ??= true;
     if (t === 'g.choice' && this.ps.privateView().personalChoice) msg.choiceId ??= this.ps.privateView().personalChoice.id;
     const error = this.protocol.validateC2S(msg);
@@ -335,6 +403,10 @@ export class PlayerGame {
 
   async act(action) {
     this.requireMatch();
+    return this.withVersionData(this.data, () => this.#act(action));
+  }
+
+  #act(action) {
     const before = this.observe();
     this.events = [];
     if (this.recorder) this.recorder.source = 'policy';
@@ -363,12 +435,16 @@ export class PlayerGame {
     if (accepted) this.revision++;
     if (this.events.length) result = { ...result, events: copy(this.events) };
     const state = this.observe();
-    await this.recorder?.recordCommand({ cmd: 'act', action: copy(action ?? null) }, before, state, { accepted, result });
+    this.recorder?.recordCommand({ cmd: 'act', action: copy(action ?? null) }, before, state, { accepted, result });
     return { accepted, result, state };
   }
 
   async wait({ maxSteps = 512 } = {}) {
     this.requireMatch();
+    return this.withVersionData(this.data, () => this.#wait(maxSteps));
+  }
+
+  #wait(maxSteps) {
     const before = this.observe();
     const executed = this.sched.executed;
     if (this.recorder) this.recorder.source = 'engine';
@@ -397,7 +473,7 @@ export class PlayerGame {
     } catch (error) { failure = error; }
     if (this.sched.executed !== executed) this.revision++;
     const state = this.observe();
-    await this.recorder?.recordCommand({ cmd: 'wait', maxSteps }, before, state,
+    this.recorder?.recordCommand({ cmd: 'wait', maxSteps }, before, state,
       failure ? { ok: false, error: failure.message } : { ok: true });
     if (failure) throw failure;
     return state;
@@ -420,18 +496,19 @@ export class PlayerGame {
       result.push(entry);
       if (result.length >= limit) break;
     }
-    return { kind, season: SEASON, source: `game/data/${kind}.json@${RULES}`, entries: result };
+    return { kind, season: this.version.season, version: this.version.id,
+      source: `game/data/${this.version.dir}${kind}.json@${RULES}`, entries: result };
   }
 
   async finishRecording() {
     this.requireMatch();
     if (!this.recorder) throw new Error('Recording is disabled');
-    this.finishedRecording ??= Promise.resolve(this.recorder.finish(this.observe()));
+    this.finishedRecording ??= Promise.resolve(this.withVersionData(this.data, () => this.recorder.finish(this.observe())));
     return await this.finishedRecording;
   }
 
   async close() {
-    this.m?.dispose();
+    if (this.m && !this.m.disposed) this.withVersionData(this.data, () => this.m.dispose());
     this.sched?.dispose();
     this.m = null;
   }

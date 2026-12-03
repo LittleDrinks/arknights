@@ -33,6 +33,7 @@ def main(argv=None):
     ev.add_argument("--partners", nargs="+", choices=("original", "mixed", "weak"))
     ev.add_argument("--mode", choices=("solo", "coop"), default="coop")
     ev.add_argument("--difficulty", choices=("NORMAL", "HARD", "ABYSS"), default="ABYSS")
+    ev.add_argument("--version", help="Official game version ID (defaults to ARK_GAME_VERSION or the engine default)")
     ev.add_argument("--workers", type=int, default=1)
     ev.add_argument("--timeout", type=float, default=120)
     ev.add_argument("--plan", action="store_true", help="Print resolved case plan without running a game")
@@ -64,19 +65,24 @@ def main(argv=None):
         selected = args.seeds if args.seeds is not None else ([17] if args.suite == "smoke" else list(range(1, 17)))
         partners = args.partners or (["original"] if args.suite == "smoke" else ["original", "mixed"])
         if args.plan:
+            from arknights.evaluate.runner import _resolve_version
+            try:
+                version = _resolve_version(ROOT, args.version)
+            except ValueError as exc:
+                ev.error(str(exc))
             print(json.dumps(dict(script=str(args.script.resolve()), suite=args.suite, mode=args.mode,
-                difficulty=args.difficulty, seeds=selected, partners=partners, workers=args.workers,
+                difficulty=args.difficulty, version=version, seeds=selected, partners=partners, workers=args.workers,
                 timeout=args.timeout, cases=len(selected) * (1 if args.mode == "solo" else len(partners))), indent=2))
             return
         if args.queue:
             from arknights.evaluate import submit
             job = submit(args.script, root=ROOT, port=args.port, label=args.label,
                 seeds=",".join(map(str, selected)), mode=args.mode, difficulty=args.difficulty,
-                partners=partners, workers=args.workers, timeout=args.timeout)
+                partners=partners, workers=args.workers, timeout=args.timeout, version=args.version)
             print(json.dumps(job, ensure_ascii=False, indent=2))
             return
         run = evaluate(args.script, root=ROOT, seeds=selected, mode=args.mode, difficulty=args.difficulty,
-                       partners=partners, timeout=args.timeout, workers=args.workers)
+                       partners=partners, timeout=args.timeout, workers=args.workers, version=args.version)
         print(json.dumps({"run": str(run.path), "summary": run.summary}, ensure_ascii=False, indent=2))
         if run.summary.get("status") != "complete":
             raise SystemExit(1)

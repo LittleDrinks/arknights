@@ -8,7 +8,7 @@ import os
 import shutil
 
 
-RULES = "6ab2468279e926d107788f63d7fe219b85f67b4a"
+RULES = "3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa"
 
 
 def _encoded(value):
@@ -28,6 +28,8 @@ class Session:
         self.root = Path(root or Path(__file__).resolve().parents[2]).resolve()
         self.directory = Path(directory) if directory is not None else None
         self.timeout, self.max_requests = timeout, max_requests
+        if 'version' not in config and (version := os.environ.get('ARK_GAME_VERSION')) is not None:
+            config['version'] = version
         self.config, self.state = config, None
         self._child = self._requests = None
         self._count = 0

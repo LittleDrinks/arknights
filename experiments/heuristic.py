@@ -8,13 +8,20 @@ round, deploys from hand, assigns ordinary equipment, and readies. No win claim.
 def play(game):
     state = game.observe()
     attempted, bought, round_ = set(), 0, None
+    selected_setup = None
     while not state["terminal"]:
         if state["round"] != round_:
             round_, attempted, bought = state["round"], set(), 0
         own, public = state["own"], state["public"]
         operations = {a["t"]: a for a in state["actions"]}
         action = None
-        if state["phase"] == "INFO_CHECK" and state["can_act"]:
+        group = operations.get("g.bondGroup", {}).get("targets")
+        command = operations.get("g.command", {}).get("targets")
+        command_key = ("command", command["effectId"][0]) if command else None
+        if group and state["can_act"] and not public.get("rerollVote") and selected_setup != public["setupRevision"]:
+            selected_setup = public["setupRevision"]
+            action = {"type": "bondGroup", "idx": group["idx"][0], "setupRevision": selected_setup}
+        elif state["phase"] == "INFO_CHECK" and state["can_act"]:
             # Public opening context is available before choosing a strategy.
             boss = public.get("bossId")
             if boss:
@@ -25,6 +32,8 @@ def play(game):
             if choices:
                 game.lookup({"kind": "bands", "id": choices[0]})
                 action = {"type": "band", "bandId": choices[0]}
+        elif "g.diyBring" in operations and state["can_act"]:
+            action = {"type": "diyBring", "slots": []}
         elif "g.choice" in operations and state["can_act"]:
             targets = operations["g.choice"]["targets"]
             choices = targets.get("idx", [])
@@ -32,6 +41,12 @@ def play(game):
                 action = {"type": "choice", "idx": choices[0]}
                 if targets.get("choiceId"):
                     action["choiceId"] = targets["choiceId"][0]
+        elif "g.commandChoice" in operations and state["can_act"]:
+            targets = operations["g.commandChoice"]["targets"]
+            action = {"type": "commandChoice", "choiceId": targets["choiceId"][0], "idx": targets["idx"][0]}
+        elif command and state["can_act"] and command_key not in attempted:
+            attempted.add(command_key)
+            action = {"type": "command", "effectId": command["effectId"][0], "target": command["target"][0]}
         elif state["phase"] == "PREP" and state["can_act"]:
             # Resolve displayed rewards before ordinary purchases.
             offer = own["shop"].get("rewardOffer")
@@ -123,4 +138,7 @@ def play(game):
         if action is None:
             state = game.wait()
         else:
-            state = game.act(action)["state"]
+            reply = game.act(action)
+            if action["type"] in ("bondGroup", "diyBring", "commandChoice") and not reply["accepted"]:
+                raise RuntimeError(f"Baseline mandatory decision rejected: {action['type']}")
+            state = reply["state"]

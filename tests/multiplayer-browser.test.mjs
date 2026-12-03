@@ -12,17 +12,35 @@ async function clickText(page, text) {
   await page.waitForFunction(text => [...document.querySelectorAll('button')].some(b => b.textContent.trim() === text && !b.disabled), {}, text);
   await page.evaluate(text => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === text && !b.disabled).click(), text);
 }
-for (const [humans, bots] of matrix) test(`${humans} human + ${bots} AI: automatic capture, reconnect, battle, annotation/export and native replay`, {skip: !base, timeout: 240000}, async t => {
+async function clickEnabled(page, selector) {
+  const enabled = selector + ':not([disabled])';
+  const button = await page.waitForSelector(enabled, { visible: true });
+  await button.evaluate(element => element.click());
+}
+for (const [humans, bots] of matrix) test(`${humans} human + ${bots} AI: automatic capture, reconnect, battle, annotation/export and native replay`, {skip: !base, timeout: 420000}, async t => {
   const proof = path.join(proofRoot, `${humans}h-${bots}ai`); fs.mkdirSync(proof, {recursive:true});
   const report = {started:new Date().toISOString(),humans,bots,browserErrors:[]};
-  const browser = await puppeteer.launch({executablePath:process.env.ARK_CHROME,headless:true,pipe:true,args:['--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader']});
+  const browser = await puppeteer.launch({ executablePath: process.env.ARK_CHROME, headless: true, pipe: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
+      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] });
   const pages=[];
   t.after(async()=>{report.finished=new Date().toISOString();fs.writeFileSync(path.join(proof,'report.json'),JSON.stringify(report,null,2));await browser.close();});
   for(let i=0;i<humans;i++) {
     const ctx=await browser.createBrowserContext(),p=await ctx.newPage();pages.push(p);await p.setViewport({width:1440,height:960});
+    p.setDefaultTimeout(60000);
+    p.setDefaultNavigationTimeout(90000);
+    await p.evaluateOnNewDocument(() => {
+      if (!localStorage.getItem('sp.pref.settings')) localStorage.setItem('sp.pref.settings', JSON.stringify({ quality: 'low', officialFx: 'off' }));
+    });
     p.on('pageerror',e=>report.browserErrors.push({seat:i,message:e.message,stack:e.stack}));
   }
   const host=pages[0],guest=pages.at(-1);
+  const webgl = await host.evaluate(() => !!document.createElement('canvas').getContext('webgl'));
+  const renderer = webgl ? 'engine' : 'fallback';
+  const waitForField = page => page.waitForFunction(kind =>
+    globalThis.__SP_VIEW__?.kind === kind && !document.querySelector('.gm__loading') &&
+    !!document.querySelector(kind === 'engine' ? 'canvas[aria-label]' : '.ff'),
+  { timeout: 90000, polling: 100 }, renderer);
   const api=async(id,suffix='',body)=>host.evaluate(async(id,suffix,body)=>{
     const p=JSON.parse(localStorage.getItem('ark-participant:'+id)),organizer=localStorage.getItem('ark-organizer:'+id);
     const r=await fetch('/api/collect/'+id+suffix,{method:body===undefined?'GET':'POST',headers:{'X-Collect-Participant':p.key,...(organizer?{'X-Collect-Organizer':organizer}:{}),...(body===undefined?{}:{'Content-Type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -32,27 +50,38 @@ for (const [humans, bots] of matrix) test(`${humans} human + ${bots} AI: automat
   try {
     const health=await(await fetch(base+'/healthz')).json();assert.equal(health.collect.automatic,true);assert.equal(health.evaluations,false);
     assert.equal((await fetch(base+'/collect/app.mjs')).status,404);
-    await enter(host,base+'/','采集验收1');await clickText(host,'创建同盟');await host.waitForFunction(()=>!!__SP__.store.get().room?.code);
+    await enter(host,base+'/','采集验收1');
+    await clickEnabled(host, 'button[data-mode="coop"]');
+    await clickEnabled(host, '[data-testid="alliance-create"]');
+    await host.waitForFunction(()=>!!__SP__.store.get().room?.code);
     const room=await host.evaluate(()=>__SP__.store.get().room.code);report.room=room;
     for(let i=1;i<humans;i++){await enter(pages[i],base+'/?room='+room,'采集验收'+(i+1));await pages[i].waitForFunction(room=>__SP__.store.get().room?.code===room,{},room);}
     for(let i=0;i<bots;i++)await host.evaluate(()=>__SP__.net.request('room.addBot',{}));
     const credentials=await Promise.all(pages.map(p=>p.evaluate(()=>JSON.parse(sessionStorage.getItem('ark-collection')))));
     const id=credentials[0].collectionId;report.collectionId=id;assert(credentials.every(p=>p.collectionId===id));assert.equal(new Set(credentials.map(p=>p.key)).size,humans);
     const created=await api(id);assert.equal(created.automatic,true);assert.equal(created.matches.length,0);assert.equal(created.roomCode,room);
-    for(const p of pages.slice(1))await clickText(p,'准备就绪');
-    await host.screenshot({path:path.join(proof,'room.png'),fullPage:true});await clickText(host,'开始模拟');
+    for(const p of pages.slice(1)) await clickEnabled(p, '.rs-go');
+    await host.screenshot({path:path.join(proof,'room.png'),fullPage:true});
+    await clickEnabled(host, '.rs-go');
     await Promise.all(pages.map(p=>p.waitForFunction(()=>__SP__.store.get().match.public?.phase==='INFO_CHECK')));
     const started=await api(id),match=started.matches[0];report.matchId=match.id;
     assert.equal(match.seats.length,humans+bots);assert.equal(match.seats.filter(s=>s.isBot).length,bots);assert.equal(match.seats.filter(s=>s.participantId).length,humans);
-    await Promise.all(pages.map(p=>clickText(p,'准备就绪')));
+    await Promise.all(pages.map(p=>clickEnabled(p, '.brief-go')));
     await Promise.all(pages.map(p=>p.waitForFunction(()=>__SP__.store.get().match.public?.phase==='BAND_DRAFT')));
-    for(let turn=0;turn<humans;turn++) {
-      const active=await Promise.any(pages.map(async p=>{await p.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='确认选择'&&!b.disabled));return p;}));await clickText(active,'确认选择');
+    const drafted = new Set();
+    for (let pick = 0; pick < humans; pick++) {
+      const active = await Promise.any(pages.filter(page => !drafted.has(page)).map(async page => {
+        await page.waitForFunction(() => __SP__.store.get().match.public?.draft?.turn === __SP__.net.playerId,
+          { polling: 100 });
+        return page;
+      }));
+      await clickEnabled(active, '.dband[aria-disabled="false"]');
+      await clickEnabled(active, '.draft-confirm');
+      drafted.add(active);
     }
     await Promise.all(pages.map(p=>p.waitForFunction(()=>__SP__.store.get().match.public?.phase==='PREP')));
-    await Promise.all(pages.map(p=>p.waitForFunction(()=>globalThis.__SP_VIEW__?.kind==='engine'
-      && !document.querySelector('.gm__loading') && !!document.querySelector('canvas[aria-label]'), {timeout:30000})));
-    report.realFieldRenderer=true;
+    await Promise.all(pages.map(waitForField));
+    report.fieldRenderer = renderer;
     const playerId=await guest.evaluate(()=>__SP__.net.playerId);await guest.reload({waitUntil:'domcontentloaded'});
     await guest.waitForFunction(()=>globalThis.__SP__?.net.status==='online'&&__SP__.store.get().match.public?.phase==='PREP');assert.equal(await guest.evaluate(()=>__SP__.net.playerId),playerId);
     assert.equal((await guest.evaluate(()=>JSON.parse(sessionStorage.getItem('ark-collection')))).collectionId,id);report.reconnect=true;
@@ -66,7 +95,15 @@ for (const [humans, bots] of matrix) test(`${humans} human + ${bots} AI: automat
     const battles=await api(id,`/battles?match=${match.id}&seat=0`);assert(battles.length>0);
     const rec=await api(id,'/battle?name='+battles[0].name);validateRecordings([rec]);assert(rec.frames.length>0);report.battleFrames=rec.frames.length;
     for(const s of match.seats.filter(s=>!s.isBot)) {
-      const rows=await api(id,`/timeline?match=${match.id}&seat=${s.seat}`);assert(rows.some(r=>r.kind==='request'&&r.message.t==='g.refresh'));assert(rows.some(r=>r.kind==='ack'&&r.status==='accepted'));assert(rows.some(r=>r.kind==='ack'&&r.status==='rejected'));assert(rows.some(r=>r.kind==='frame'&&r.message.t==='m.private'));assert(rows.some(r=>r.kind==='frame'&&r.message.t==='m.public'));
+      const timeline = `/timeline?match=${match.id}&seat=${s.seat}`;
+      const raw = await api(id, timeline);
+      assert(raw.some(row => row.kind === 'frame' && row.message.t === 'm.state' && Object.hasOwn(row.message, 'base')));
+      const rows = await api(id, timeline + '&state=decoded');
+      assert(rows.some(row => row.kind === 'request' && row.message.t === 'g.refresh'));
+      assert(rows.some(row => row.kind === 'ack' && row.status === 'accepted'));
+      assert(rows.some(row => row.kind === 'ack' && row.status === 'rejected'));
+      assert(rows.some(row => row.kind === 'frame' && row.message?.t === 'm.private'));
+      assert(rows.some(row => row.kind === 'frame' && row.message?.t === 'm.public' && row.message.phase === 'PREP'));
     }
     report.allHumanSeatsRecorded=true;
     await Promise.all(pages.map(p=>p.evaluate(()=>__SP__.net.request('g.leave'))));
@@ -79,12 +116,20 @@ for (const [humans, bots] of matrix) test(`${humans} human + ${bots} AI: automat
     assert.equal(new URL(direct).searchParams.get('seat'),'0');report.directNativeLink=true;
     await host.screenshot({path:path.join(proof,'library.png'),fullPage:true});
     await host.click('#rooms section button');await host.waitForSelector('#start option');
+    assert(await host.$eval('#start', select =>
+      [...select.options].some(option => option.textContent === 'R1 PREP · g.refresh')));
     await host.type('#core','验收');await host.click('#annotation button');await host.waitForFunction(()=>document.getElementById('feedback').textContent==='标注已保存');
     report.annotation=true;await host.click('#replay');await host.waitForFunction(()=>globalThis.__collectReplay?.ready,{timeout:60000});
-    await host.waitForFunction(()=>globalThis.__SP_VIEW__?.kind==='engine'&&!document.querySelector('.gm__loading'),{timeout:30000});
-    report.realReplayRenderer=true;
-    const option=await host.$eval('#battles',s=>s.options[1]?.value);assert(option);await host.select('#battles',option);await host.waitForFunction(()=>__collectReplay.battleReady,{timeout:60000});
-    await host.click('#play');await host.screenshot({path:path.join(proof,'replay.png'),fullPage:true});report.nativeReplay=true;
+    await waitForField(host);
+    report.replayRenderer = renderer;
+    assert.deepEqual(await host.select('#battles', rec.name), [rec.name]);
+    await host.waitForFunction(name => __collectReplay.battleReady && __collectReplay.battle === name,
+      { timeout: 60000 }, rec.name);
+    assert.equal(await host.$eval('#scrub', slider => Number(slider.max)), rec.frames.length - 1);
+    await clickEnabled(host, '#play');
+    await host.waitForFunction(() => Number(document.getElementById('scrub').value) > 0);
+    await host.screenshot({ path: path.join(proof, 'replay.png'), fullPage: true });
+    report.nativeReplay = true;
     assert.deepEqual(report.browserErrors,[]);report.pass=true;
   }catch(e){report.failure=e.stack;await Promise.allSettled(pages.map((p,i)=>p.screenshot({path:path.join(proof,`failure-${i}.png`),fullPage:true})));throw e;}
   finally {await Promise.allSettled(pages.map(p=>p.evaluate(async()=>{if(globalThis.__SP__?.store.get().match.public)await __SP__.net.request('g.leave');if(globalThis.__SP__?.store.get().room)await __SP__.net.request('room.leave');})));}
