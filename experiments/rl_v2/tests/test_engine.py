@@ -1,6 +1,10 @@
 from collections import deque
 import importlib.util
+import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -39,6 +43,86 @@ class PlayerTape:
 
 
 class EngineProbe(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Uses Linux process signals")
+    def test_killed_node_discards_an_episode_during_the_batch_drain(self):
+        from types import SimpleNamespace
+        import torch
+        from experiments.rl_v2.actors import ActorPool
+        from experiments.rl_v2.trainer import Rollouts, update
+
+        class PacedTransport:
+            size = 2
+
+            def __init__(self, pool):
+                self.pool = pool
+                self.pending = {}
+                self.initial_batches = 2
+                self.slow_acts = 0
+                self.fast_completed = False
+
+            def submit(self, command, requests):
+                if command == "act" and 0 in requests:
+                    self.slow_acts += 1
+                    if self.slow_acts == 3:
+                        if not self.fast_completed:
+                            raise AssertionError("Slow actor reached the fault before fast actor finished")
+                        worker = self.pool.workers[0][1].pid
+                        node, = map(int, subprocess.check_output(
+                            ["ps", "-o", "pid=", "--ppid", str(worker)], text=True).split())
+                        os.kill(node, signal.SIGKILL)
+                self.pending.update({actor: command for actor in requests})
+                self.pool.submit(command, requests)
+
+            def receive(self, *, min_batch):
+                actors = set(self.pending)
+                if self.initial_batches:
+                    self.initial_batches -= 1
+                elif 1 in actors:
+                    actors = {1}
+                replies = {}
+                while actors - replies.keys():
+                    ready = self.pool.receive(actors - replies.keys(), timeout=10)
+                    if not ready:
+                        raise AssertionError("Actor failed to reply")
+                    replies.update(ready)
+                for actor, (ok, result) in replies.items():
+                    command = self.pending.pop(actor)
+                    if ok:
+                        state = result[0] if command == "reset" else result["state"]
+                        state["test_actor"] = actor
+                        self.fast_completed |= actor == 1 and state["terminal"]
+                return replies
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.values = torch.nn.ParameterList([torch.nn.Parameter(torch.zeros(())) for _ in range(2)])
+
+            def forward(self, samples):
+                logp = [torch.tensor([0.0] + [-torch.inf] * (count - 1)) for _, count in samples]
+                values = torch.stack([self.values[actor] for actor, _ in samples])
+                return SimpleNamespace(values=values, log_probs=logp,
+                                       aux=torch.zeros(len(samples), 2), entropy=torch.zeros(len(samples)))
+
+        model = Model()
+        policy = SimpleNamespace(model=model, history_bank=(),
+                                 sample=lambda state, *_args, **_kwargs: (
+                                     state["test_actor"], len(state["candidates"])))
+        config = {"mode": "solo", "difficulty": "NORMAL", "version": "act3autochess@V3_1"}
+        with ActorPool(2, max_actions=3) as pool:
+            transport = PacedTransport(pool)
+            rollouts = Rollouts(transport, policy, config)
+            first = rollouts.collect(1)
+            self.assertEqual(transport.slow_acts, 3)
+            self.assertEqual([item.actor for item in first], [1, 1, 1])
+            optimizer = torch.optim.Adam(model.parameters())
+            self.assertIsNotNone(update(model, optimizer, first))
+            self.assertEqual(rollouts.metrics()["counts"]["technical_failure"], 1)
+            self.assertEqual(rollouts.active, {})
+            self.assertIsNone(model.values[0].grad)
+            self.assertNotIn(model.values[0], optimizer.state)
+            self.assertEqual(model.values[0].item(), 0.0)
+
     def test_two_seasons_rollout_ppo_export_and_frozen_evaluation(self):
         import torch
         from arknights.adapter import Session
@@ -63,10 +147,13 @@ class EngineProbe(unittest.TestCase):
                 with ActorPool(4, tmp_dir=temp, max_actions=policy.max_actions) as pool:
                     trainer = Rollouts(pool, policy, config, seed=71)
                     items = trainer.collect(32)
-                    self.assertEqual([sum(d.actor == i for d in items) for i in range(4)], [32] * 4)
+                    self.assertGreaterEqual(len(items), 128)
+                    self.assertEqual({item.episode for item in items},
+                                     {item.episode for item in items if item.boundary == "terminal"})
                     self.assertTrue(all(item.boundary != "failure" for item in items))
                     update(policy.model, optimizer, items, epochs=2, minibatch=128)
-                    self.assertEqual(int(optimizer.state[policy.model.value_head.weight]["step"]), 2)
+                    self.assertEqual(int(optimizer.state[policy.model.value_head.weight]["step"]),
+                                     2 * ((len(items) + 127) // 128))
                     decisions_s = len(items) / (time.monotonic() - started)
                     checkpoint = Path(temp) / "weights.pt"
                     save_checkpoint(checkpoint, policy.model, policy.encoder, max_actions=policy.max_actions)

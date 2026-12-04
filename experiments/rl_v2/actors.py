@@ -1,17 +1,68 @@
 """Persistent, isolated workers over the adapter's public player protocol."""
 import contextlib
+from dataclasses import dataclass, field
 from hashlib import sha256
 import multiprocessing as mp
 import os
 from pathlib import Path
+import pickle
+from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
 import shutil
 import signal
+import socket
+from struct import Struct
 import tempfile
 import threading
 import time
 
 from arknights.adapter import RULES
 from arknights.evaluate import process as protocol
+
+
+FRAME_SIZE = Struct("!I")
+IO_CHUNK = 65536
+
+
+def _frame(message):
+    payload = pickle.dumps(message, protocol=pickle.HIGHEST_PROTOCOL)
+    return FRAME_SIZE.pack(len(payload)) + payload
+
+
+def _read_exact(conn, length):
+    data = bytearray()
+    while len(data) < length:
+        chunk = conn.recv(min(IO_CHUNK, length - len(data)))
+        if not chunk:
+            raise EOFError("Actor socket closed")
+        data.extend(chunk)
+    return data
+
+
+@dataclass
+class _Request:
+    outgoing: memoryview
+    incoming: bytearray = field(default_factory=bytearray)
+    reply: tuple | None = None
+
+    def write(self, conn):
+        try:
+            sent = conn.send(self.outgoing[:IO_CHUNK])
+        except BlockingIOError:
+            return
+        self.outgoing = self.outgoing[sent:]
+
+    def read(self, conn):
+        try:
+            chunk = conn.recv(IO_CHUNK)
+        except BlockingIOError:
+            return
+        if not chunk:
+            raise EOFError("Actor socket closed")
+        self.incoming.extend(chunk)
+        if len(self.incoming) >= FRAME_SIZE.size:
+            length, = FRAME_SIZE.unpack_from(self.incoming)
+            if len(self.incoming) == FRAME_SIZE.size + length:
+                self.reply = pickle.loads(memoryview(self.incoming)[FRAME_SIZE.size:])
 
 
 def replay_fingerprint(state):
@@ -97,10 +148,9 @@ def _serve(conn, directory, max_actions):
     try:
         with conn:
             while True:
-                command, payload = conn.recv()
+                length, = FRAME_SIZE.unpack(_read_exact(conn, FRAME_SIZE.size))
+                command, payload = pickle.loads(_read_exact(conn, length))
                 try:
-                    if command == "close":
-                        break
                     if command == "reset":
                         config, prefix, *restart = payload
                         if backend is None or backend.child.closed:
@@ -126,10 +176,11 @@ def _serve(conn, directory, max_actions):
                         result = session.lookup(payload)
                     else:
                         raise ValueError("Unknown worker command")
-                    conn.send((True, result))
+                    reply = True, result
                 except Exception as exc:
-                    conn.send((False, f"{type(exc).__name__}: {exc}"))
-    except (EOFError, BrokenPipeError):
+                    reply = False, f"{type(exc).__name__}: {exc}"
+                conn.sendall(_frame(reply))
+    except (EOFError, OSError):
         pass
     finally:
         if backend is not None:
@@ -142,7 +193,7 @@ def _exit_on_signal(signum, _frame):
 
 
 class ActorPool:
-    def __init__(self, size, tmp_dir="/tmp", max_actions=512):
+    def __init__(self, size, tmp_dir=None, max_actions=512):
         if not 1 <= size <= 128:
             raise ValueError("Actor count must be in 1..128")
         self.size, self.tmp_dir, self.max_actions = size, tmp_dir, max_actions
@@ -150,6 +201,7 @@ class ActorPool:
     def __enter__(self):
         self.directory = None
         self.workers = {}
+        self.pending = {}
         self._handlers = {}
         self._starting = True
         self._closing = False
@@ -182,7 +234,8 @@ class ActorPool:
         starting = self._starting
         self._starting = True
         try:
-            parent, child = self.context.Pipe()
+            parent, child = socket.socketpair()
+            parent.setblocking(False)
             try:
                 worker = self.context.Process(target=_serve, args=(child, self.directory.name, self.max_actions))
                 worker.start()
@@ -197,10 +250,10 @@ class ActorPool:
             if not starting and self._pending_signal is not None:
                 self._interrupt(self._pending_signal, None)
 
-    def exchange(self, command, payloads):
-        """Dispatch all requests before receiving any; per-actor faults stay local."""
-        replies = {}
-        pending = {}
+    def submit(self, command, payloads):
+        """Send one request per idle actor, without waiting for a response."""
+        if self.pending.keys() & payloads.keys():
+            raise ValueError("Actor already has a pending request")
         for actor, payload in payloads.items():
             try:
                 current = self.workers.get(actor)
@@ -209,34 +262,73 @@ class ActorPool:
                         self._stop(actor)
                     self._start(actor)
                 conn, _ = self.workers[actor]
-                conn.send((command, payload))
-                pending[actor] = conn
+                request = _Request(memoryview(_frame((command, payload))))
+                request.write(conn)
+                self.pending[actor] = request
             except (OSError, KeyError) as exc:
-                replies[actor] = False, str(exc)
-        for actor, conn in pending.items():
-            try:
-                replies[actor] = conn.recv()
-            except (EOFError, OSError) as exc:
-                replies[actor] = False, f"Actor disconnected: {exc}"
+                self.pending[actor] = _Request(memoryview(b""), reply=(False, str(exc)))
+
+    def receive(self, actors=None, *, min_batch=1, batch_window=0.002, timeout=None):
+        """Receive ready replies, coalescing briefly after the first reply."""
+        selected = set(self.pending) if actors is None else self.pending.keys() & set(actors)
+        if not selected:
+            return {}
+        target = min(min_batch, len(selected))
+        replies = {actor: self.pending[actor].reply for actor in selected if self.pending[actor].reply is not None}
+        first_deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = time.monotonic() + batch_window if replies else None
+        with DefaultSelector() as selector:
+            for actor, request in self.pending.items():
+                if request.reply is None and (request.outgoing or actor in selected):
+                    mask = EVENT_WRITE if request.outgoing else EVENT_READ
+                    selector.register(self.workers[actor][0], mask, actor)
+            while selector.get_map():
+                limit = first_deadline if deadline is None else deadline
+                delay = None if limit is None else max(0, limit - time.monotonic())
+                events = selector.select(0 if len(replies) >= target else delay)
+                if not events:
+                    break
+                for key, mask in events:
+                    actor, conn = key.data, key.fileobj
+                    request = self.pending[actor]
+                    try:
+                        if mask == EVENT_WRITE:
+                            request.write(conn)
+                            if not request.outgoing:
+                                if actor in selected:
+                                    selector.modify(conn, EVENT_READ, actor)
+                                else:
+                                    selector.unregister(conn)
+                        else:
+                            request.read(conn)
+                    except (EOFError, OSError) as exc:
+                        request.reply = False, f"Actor disconnected: {exc}"
+                    if request.reply is not None:
+                        selector.unregister(conn)
+                        if actor in selected:
+                            replies[actor] = request.reply
+                            if deadline is None:
+                                deadline = time.monotonic() + batch_window
+                if len(replies) >= target or (limit is not None and time.monotonic() >= limit):
+                    break
+        for actor in replies:
+            del self.pending[actor]
         return replies
 
-    def _request_close(self, actor):
-        conn, _ = self.workers[actor]
-        with contextlib.suppress(OSError):
-            conn.send(("close", None))
-        conn.close()
+    def exchange(self, command, payloads):
+        """Synchronously exchange requests with just the specified actors."""
+        self.submit(command, payloads)
+        replies = {}
+        while len(replies) < len(payloads):
+            replies.update(self.receive(payloads.keys() - replies.keys()))
+        return replies
 
     def _stop(self, actor, *, deadline=None):
+        conn, worker = self.workers[actor]
         if deadline is None:
-            self._request_close(actor)
-            deadline = time.monotonic() + 2
-        _, worker = self.workers[actor]
+            self._terminate(worker)
+            deadline = time.monotonic() + 0.75
         worker.join(max(0, deadline - time.monotonic()))
-        if worker.is_alive():
-            # Give the worker's finally block a turn to reap its Node process
-            # even when the ordinary close command is stuck behind an RPC.
-            worker.terminate()
-            worker.join(0.5)
         if worker.is_alive():
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(worker.pid, signal.SIGKILL)
@@ -246,15 +338,23 @@ class ActorPool:
         # Also reap a backend left behind when the Python worker died first.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(worker.pid, signal.SIGKILL)
+        conn.close()
         worker.close()
         del self.workers[actor]
+
+    @staticmethod
+    def _terminate(worker):
+        if worker.is_alive():
+            with contextlib.suppress(ProcessLookupError):
+                worker.terminate()
+                os.kill(worker.pid, signal.SIGCONT)
 
     def __exit__(self, *_):
         self._closing = True
         try:
-            for actor in self.workers:
-                self._request_close(actor)
-            deadline = time.monotonic() + 2
+            for _, worker in self.workers.values():
+                self._terminate(worker)
+            deadline = time.monotonic() + 0.75
             for actor in list(self.workers):
                 self._stop(actor, deadline=deadline)
         finally:

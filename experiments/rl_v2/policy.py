@@ -1,5 +1,5 @@
 """Checkpoint I/O and the shared Stronghold/MAA inference entry point."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -13,6 +13,9 @@ from .model import EntityTransformer
 from .projection import StrongholdSession, fingerprint, sanitize_intent_state, sanitize_lookup
 
 
+TRAIN_CONFIG_DEFAULTS = {"reward_mode": "staged", "ppo_epochs": 2, "entropy_floor": 0.4}
+
+
 class PolicyFailure(RuntimeError):
     """A decision-level failure with the public action and round counters."""
 
@@ -24,6 +27,11 @@ class PortablePolicy:
     history_mode: str = "true"
     max_actions: int = 512
     history_bank: tuple = ()
+    recent_natural_wins: tuple = ()
+    lam: float = 0.95
+    anneal_wins: float = 0.0
+    optimizer_state: dict | None = None
+    train_config: dict = field(default_factory=TRAIN_CONFIG_DEFAULTS.copy)
 
     def sample(self, state, lookup, *, drop_ids=False, shuffled_history=None):
         return self.encoder.encode(
@@ -85,24 +93,32 @@ def battle_prediction(aux):
     return {"lp_loss": max(0.0, float(aux[0])), "passed": float(aux[1].sigmoid())}
 
 
-def save_checkpoint(path, model, encoder, *, history_mode="true", max_actions=512, history_bank=()):
+def save_checkpoint(path, model, encoder, *, history_mode="true", max_actions=512, history_bank=(),
+                    recent_natural_wins=(), lam=0.95, anneal_wins=0.0, optimizer_state=None, train_config=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".rl2-")
     try:
         with os.fdopen(fd, "wb") as stream:
-            torch.save({
+            checkpoint = {
                 "format": 2, "model": model.state_dict(), "encoder": encoder.state_dict(),
                 "use_lora": bool(model.use_lora),
                 "history_mode": history_mode, "max_actions": max_actions,
                 "history_bank": list(history_bank),
-            }, stream)
+                "recent_natural_wins": list(recent_natural_wins)[-64:],
+                "lam": lam, "anneal_wins": anneal_wins,
+            }
+            if optimizer_state is not None:
+                checkpoint["optimizer"] = optimizer_state
+            if train_config is not None:
+                checkpoint["train_config"] = dict(train_config)
+            torch.save(checkpoint, stream)
         os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
 
 
-def load_checkpoint(path, device="cpu"):
+def load_checkpoint(path, device="cpu", *, load_optimizer=False):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if checkpoint["format"] not in (1, 2):
         raise ValueError("Unsupported RL v2 checkpoint format")
@@ -117,8 +133,14 @@ def load_checkpoint(path, device="cpu"):
     model.load_state_dict(weights, strict=True)
     encoder = FeatureEncoder()
     encoder.load_state_dict(checkpoint["encoder"])
-    return PortablePolicy(model.to(device).eval(), encoder, checkpoint["history_mode"],
-                          checkpoint["max_actions"], tuple(checkpoint["history_bank"]))
+    return PortablePolicy(model.to(device).eval(), encoder,
+                          history_mode=checkpoint.get("history_mode", "true"),
+                          max_actions=checkpoint.get("max_actions", 512),
+                          history_bank=tuple(checkpoint.get("history_bank", ())),
+                          recent_natural_wins=tuple(checkpoint.get("recent_natural_wins", ())),
+                          lam=checkpoint.get("lam", 0.95), anneal_wins=checkpoint.get("anneal_wins", 0.0),
+                          optimizer_state=checkpoint.get("optimizer") if load_optimizer else None,
+                          train_config=TRAIN_CONFIG_DEFAULTS | checkpoint.get("train_config", {}))
 
 
 def export_policy(directory, checkpoint):

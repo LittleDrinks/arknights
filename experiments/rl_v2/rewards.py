@@ -4,8 +4,7 @@ from math import isfinite
 
 SHAPING_CAP = 0.30
 BOSS_CAP = 0.15
-# These weights consume at most 0.10 of the episode budget. The remaining 0.05
-# covers changes in the early LP deficit.
+EARLY_SURVIVAL = {1: 0.003, 2: 0.004, 3: 0.005, 4: 0.007, 5: 0.009, 6: 0.012}
 WAVE_WEIGHT = {7: 0.006, 8: 0.008, 9: 0.010, 10: 0.012, 11: 0.014, 12: 0.025, 13: 0.025}
 EARLY_CAP = 0.05
 
@@ -62,6 +61,8 @@ class RewardTracker:
             self.stats["round_passes"][number] = passed
             if number == 14 and passed:
                 self.stats["r14_win"] = True
+        survival = (EARLY_SURVIVAL.get(number, 0.0)
+                    if record.get("participated") is True and _numeric(after) and after > 0 else 0.0)
         if number <= self.early_until and _numeric(after):
             if not _numeric(before) and _numeric(lost):
                 before = after + max(0, lost)
@@ -69,7 +70,9 @@ class RewardTracker:
                 added_deficit = max(0, max(0, self.lp_safe - after) - max(0, self.lp_safe - before))
                 penalty = min(EARLY_CAP - self.early_spent, EARLY_CAP * added_deficit / self.lp_safe)
                 self.early_spent += penalty
-                return -penalty
+                return survival - penalty
+        if number in EARLY_SURVIVAL:
+            return survival
         if number in WAVE_WEIGHT:
             weight = WAVE_WEIGHT[number]
             if passed is True:
@@ -96,7 +99,7 @@ class RewardTracker:
         records = state.get("battle_records", state.get("history", ()))
         for record in records:
             number = record.get("round")
-            if type(number) is not int or number < 1 or number in self.seen:
+            if type(number) is not int or number < 1 or number in self.seen or record.get("completed") is False:
                 continue
             self.seen.add(number)
             # Prefixes also consume capped early deficit credit, so restarting
@@ -136,4 +139,6 @@ class RewardTracker:
             return 0.0
         if failed and self.mode == "staged":
             return reward - 1.0 - SHAPING_CAP - self.intermediate_return
-        return reward + (1.0 if full_clear else -1.0)
+        if full_clear:
+            return reward + 1.0 - min(0.0, self.intermediate_return)
+        return reward - 1.0

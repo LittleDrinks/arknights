@@ -1,15 +1,124 @@
 import os
 from pathlib import Path
+import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from experiments.rl_v2.actors import ActorPool, replay_fingerprint
 
 
 class ActorPoolProbe(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Uses Linux process signals")
+    def test_ready_actors_keep_stepping_while_one_backend_is_stopped(self):
+        with ActorPool(3) as pool:
+            configs = {actor: ({"mode": "solo", "difficulty": "NORMAL", "seed": 50 + actor}, ())
+                       for actor in range(3)}
+            initial = pool.exchange("reset", configs)
+            self.assertTrue(all(ok for ok, _ in initial.values()))
+            worker = pool.workers[0][1].pid
+            node, = map(int, subprocess.check_output(
+                ["ps", "-o", "pid=", "--ppid", str(worker)], text=True).split())
+            actions = {actor: (next(action for action in state["candidates"]
+                                    if action["type"] == "confirm"), None)
+                       for actor, (_, (state, _)) in initial.items()}
+            state = initial[0][1][0]
+            for kind in ("confirm", "band"):
+                action = next(action for action in state["candidates"] if action["type"] == kind)
+                ok, reply = pool.exchange("act", {0: (action, None)})[0]
+                self.assertTrue(ok and reply["accepted"])
+                state = reply["state"]
+            prediction = {"passed": 0.6, "lp_loss": 1.5}
+            actions[0] = next(action for action in state["candidates"] if action["type"] == "ready"), prediction
+            os.kill(node, signal.SIGSTOP)
+            try:
+                pool.submit("act", actions)
+                with self.assertRaises(ValueError):
+                    pool.submit("reset", configs)
+                for cycle in range(3):
+                    completed = {}
+                    while len(completed) < 2:
+                        replies = pool.receive(min_batch=3, timeout=5)
+                        self.assertTrue(replies, "Fast actors stalled behind the stopped backend")
+                        completed.update(replies)
+                    self.assertEqual(set(completed), {1, 2})
+                    self.assertTrue(all(ok and reply["accepted"] for ok, reply in completed.values()))
+                    reset = pool.exchange("reset", {actor: configs[actor] for actor in completed})
+                    for actor, (ok, (state, replayed)) in reset.items():
+                        self.assertTrue(ok)
+                        self.assertFalse(replayed)
+                        self.assertEqual(replay_fingerprint(state), replay_fingerprint(initial[actor][1][0]))
+                    if cycle < 2:
+                        pool.submit("act", {actor: actions[actor] for actor in completed})
+            finally:
+                os.kill(node, signal.SIGCONT)
+            actor, (ok, reply) = pool.receive(timeout=5).popitem()
+            self.assertEqual(actor, 0)
+            self.assertTrue(ok and reply["accepted"])
+            self.assertEqual(reply["state"]["battle_records"][0]["prediction"], prediction)
+            self.assertEqual(pool.receive(), {})
+
+    @unittest.skipUnless(sys.platform == "linux", "Uses Linux process signals")
+    def test_large_request_to_paused_worker_does_not_block_other_rpcs(self):
+        config = {"mode": "solo", "difficulty": "NORMAL", "seed": 51}
+        with ActorPool(2) as pool:
+            self.assertTrue(all(ok for ok, _ in pool.exchange("reset", {0: (config, ()), 1: (config, ())}).values()))
+            worker = pool.workers[0][1].pid
+            os.kill(worker, signal.SIGSTOP)
+            def stalled(*_):
+                raise AssertionError("submit blocked while writing to the paused worker")
+            handler = signal.signal(signal.SIGALRM, stalled)
+            signal.alarm(5)
+            try:
+                pool.submit("reset", {0: (config, (bytes(2**20),), config, None)})
+                pool.submit("lookup", {1: {"kind": "chess", "limit": 1}})
+                replies = pool.receive(timeout=3)
+                self.assertEqual(set(replies), {1})
+                self.assertTrue(replies[1][0])
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, handler)
+                os.kill(worker, signal.SIGCONT)
+            self.assertTrue(pool.receive(timeout=5)[0][0])
+
+    @unittest.skipUnless(sys.platform == "linux", "Uses Linux socket backpressure")
+    def test_partial_reply_from_paused_worker_does_not_hide_complete_reply(self):
+        socketpair = socket.socketpair
+
+        def bounded_socketpair(*args, **kwargs):
+            parent, child = socketpair(*args, **kwargs)
+            child.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            return parent, child
+
+        config = {"mode": "solo", "difficulty": "NORMAL", "seed": 51}
+        with patch("socket.socketpair", side_effect=bounded_socketpair), ActorPool(2) as pool:
+            self.assertTrue(all(ok for ok, _ in pool.exchange("reset", {0: (config, ()), 1: (config, ())}).values()))
+            channel, process = pool.workers[0]
+            pool.submit("lookup", {0: {"kind": "chess", "limit": 100}})
+            self.assertTrue(select.select([channel], [], [], 5)[0])
+            os.kill(process.pid, signal.SIGSTOP)
+            def stalled(*_):
+                raise AssertionError("receive blocked on an incomplete frame")
+            handler = signal.signal(signal.SIGALRM, stalled)
+            signal.alarm(5)
+            try:
+                pool.submit("lookup", {1: {"kind": "chess", "limit": 1}})
+                replies = pool.receive(timeout=3)
+                self.assertEqual(set(replies), {1})
+                self.assertTrue(replies[1][0])
+                self.assertEqual(pool.receive(timeout=0.05), {})
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, handler)
+                os.kill(process.pid, signal.SIGCONT)
+            ok, result = pool.receive(timeout=5)[0]
+            self.assertTrue(ok)
+            self.assertEqual(len(result["entries"]), 100)
+
     def test_prefix_fingerprints_each_visible_reply(self):
         config = {"mode": "solo", "difficulty": "NORMAL", "seed": 51}
         fallback = {**config, "seed": 52}
@@ -78,9 +187,11 @@ with ActorPool(1, tmp_dir=sys.argv[1]) as pool:
         raise RuntimeError(f"Expected persistent Node child, got {children}")
     if sys.argv[2] == "busy":
         os.kill(int(children[0]), signal.SIGSTOP)
+        pool.submit("lookup", {0: {"kind": "chess", "limit": 1}})
+        os.kill(worker, signal.SIGSTOP)
     print(worker, children[0], pool.directory.name, flush=True)
     if sys.argv[2] == "busy":
-        pool.exchange("lookup", {0: {"kind": "chess", "limit": 1}})
+        pool.receive()
     else:
         signal.pause()
 """
@@ -100,7 +211,7 @@ with ActorPool(1, tmp_dir=sys.argv[1]) as pool:
                         for pid in (worker, node):
                             self.assertTrue(Path(f"/proc/{pid}").exists())
                         child.send_signal(signum)
-                        _, error = child.communicate()
+                        _, error = child.communicate(timeout=5)
                         self.assertEqual(child.returncode, 128 + signum, error)
                         for pid in (worker, node):
                             self.assertFalse(Path(f"/proc/{pid}").exists(), f"Leaked child {pid}")

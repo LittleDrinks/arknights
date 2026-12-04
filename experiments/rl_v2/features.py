@@ -228,16 +228,70 @@ class FeatureEncoder:
             raise ValueError(f'ID slots must be in 1..{ID_SLOTS - 1}')
         self.semantics = semantics if semantics is not None else SemanticCache()
         self.catalog = {}
+        self.seen_slots = {}
 
     def state_dict(self):
         return {'id_map': dict(self.id_map), 'encoder_id': self.semantics.encoder_id,
-                'vectors': dict(self.semantics.vectors), 'catalog': dict(self.catalog)}
+                'vectors': dict(self.semantics.vectors), 'catalog': dict(self.catalog),
+                'seen_slots': {identity: tuple(sorted(slots)) for identity, slots in self.seen_slots.items()}}
 
     def load_state_dict(self, state):
         semantics = SemanticCache(state['encoder_id'])
         semantics.vectors.update(state['vectors'])
         self.__init__(id_map=state['id_map'], semantics=semantics)
         self.catalog.update(state['catalog'])
+        if 'seen_slots' in state:
+            self.seen_slots.update({identity: set(slots) for identity, slots in state['seen_slots'].items()})
+        else:
+            self.seen_slots.update({identity: {self.entity_slot(identity)} for identity in self.catalog})
+
+    def merge_state_dict(self, state):
+        """Add cache entries without changing features already used by the checkpoint."""
+        incoming = FeatureEncoder()
+        incoming.load_state_dict(state)
+        known = {identity: set(slots) for identity, slots in self.seen_slots.items()}
+        for identity in self.catalog.keys() | self.id_map.keys():
+            known.setdefault(identity, set()).add(self.entity_slot(identity))
+        occupied = {slot for slots in known.values() for slot in slots if slot}
+        additions = {}
+        for identity, slot in incoming.id_map.items():
+            current = known.get(identity)
+            if current is not None and current != {slot}:
+                raise ValueError(f'ID slot conflict for {identity!r}: {sorted(current)} != [{slot}]')
+            if identity not in self.id_map:
+                if current is None and slot in occupied:
+                    raise ValueError(f'ID slot conflict at slot {slot} for {identity!r}')
+                additions[identity] = slot
+                occupied.add(slot)
+        implicit = incoming.catalog.keys() | incoming.seen_slots.keys()
+        for identity in implicit - self.catalog.keys() - self.id_map.keys() - additions.keys():
+            if identity in incoming.catalog:
+                slot = incoming.entity_slot(identity)
+                if identity in known and known[identity] != {slot}:
+                    raise ValueError(f'ID slot conflict for {identity!r}: {sorted(known[identity])} != [{slot}]')
+                slots = {slot}
+            else:
+                slots = incoming.seen_slots[identity]
+            if identity not in known and (conflicts := occupied & slots):
+                raise ValueError(f'ID slot conflict at slot {min(conflicts)} for {identity!r}')
+        if incoming.semantics.encoder_id != self.semantics.encoder_id:
+            raise ValueError('Feature cache and checkpoint use different semantic encoders')
+        self.id_map.update(additions)
+        for key, value in incoming.semantics.vectors.items():
+            self.semantics.vectors.setdefault(key, value)
+        for key, value in incoming.catalog.items():
+            self.catalog.setdefault(key, value)
+
+    def entity_slot(self, identity, *, has_catalog=None):
+        if identity in self.id_map:
+            return self.id_map[identity]
+        if has_catalog is None:
+            entry, _ = self.catalog.get(identity, ({}, None))
+            has_catalog = bool(entry)
+        if not has_catalog:
+            return 0
+        digest = hashlib.blake2b('\0'.join(identity).encode(), digest_size=4, person=b'ark-id2').digest()
+        return 1 + int.from_bytes(digest, 'little') % (ALIGNMENT_ID_START - 1)
 
     def _catalog_entry(self, lookup, version, kind, visible_id):
         if not isinstance(visible_id, str) or not kind:
@@ -303,10 +357,9 @@ class _Frame:
                              + _one_hot(record.get('dir'), DIRS) + _one_hot(visible, VISIBILITY)
                              + numeric + (0.,) * (ENTITY_NUMERIC_WIDTH - len(numeric)) + embedding)
         identity = (self.version, lookup_kind or kind, visible_id)
-        slot = self.encoder.id_map.get(identity, 0)
-        if not slot and not self.drop_ids and content:
-            digest = hashlib.blake2b('\0'.join(identity).encode(), digest_size=4, person=b'ark-id2').digest()
-            slot = 1 + int.from_bytes(digest, 'little') % (ALIGNMENT_ID_START - 1)
+        slot = self.encoder.entity_slot(identity, has_catalog=bool(content))
+        if visible_id is not None:
+            self.encoder.seen_slots.setdefault(identity, set()).add(slot)
         self.ids.append(0 if self.drop_ids else slot)
         index = len(self.entities) - 1
         if position:

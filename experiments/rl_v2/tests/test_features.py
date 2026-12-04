@@ -5,6 +5,71 @@ from experiments.rl_v2.features import FeatureEncoder
 
 
 class ConsequenceProbe(unittest.TestCase):
+    def test_restored_cache_rejects_implicit_collision_with_an_explicit_slot(self):
+        version = "act2autochess"
+        original = FeatureEncoder(id_map={(version, "chess", "a"): 893}).state_dict()
+        incoming = FeatureEncoder()
+        state = {"version": version, "own": {"hand": [{"id": "b", "kind": "chess"}]}}
+        sample = incoming.encode(state, lambda query: {"entries": [{"id": query["id"]}]})
+        self.assertIn(893, sample.entity_ids)
+        saved = incoming.state_dict()
+        self.assertEqual(saved["id_map"], {})
+        for cache in ({**saved, "seen_slots": {}}, {**saved, "catalog": {}}):
+            with self.subTest(catalog=bool(cache["catalog"])):
+                restored = FeatureEncoder()
+                restored.load_state_dict(original)
+                with self.assertRaisesRegex(ValueError, "ID slot conflict at slot 893"):
+                    restored.merge_state_dict(cache)
+                self.assertEqual(restored.state_dict(), original)
+
+    def test_restored_cache_rejects_another_id_at_an_implicit_slot(self):
+        state = {"version": "act2autochess", "own": {"hand": [{"id": "a", "kind": "chess"}]}}
+        encoder = FeatureEncoder()
+        sample = encoder.encode(state, lambda query: {"entries": [{"id": query["id"]}]})
+        self.assertIn(95, sample.entity_ids)
+        saved = encoder.state_dict()
+        cache = FeatureEncoder(id_map={("act2autochess", "chess", "b"): 95}).state_dict()
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                restored = FeatureEncoder()
+                restored.load_state_dict({key: value for key, value in saved.items()
+                                          if not legacy or key != "seen_slots"})
+                with self.assertRaisesRegex(ValueError, "ID slot conflict"):
+                    restored.merge_state_dict(cache)
+                self.assertEqual(restored.encode(state), sample)
+
+    def test_restored_cache_rejects_remapping_an_entity_seen_at_zero(self):
+        identity = ("act2autochess", "chess", "a")
+        state = {"version": identity[0], "own": {"hand": [{"id": "a", "kind": "chess"}]}}
+        cache = FeatureEncoder(id_map={identity: 8}).state_dict()
+        for empty_reply in ({"entries": []}, None):
+            with self.subTest(empty_reply=empty_reply):
+                encoder = FeatureEncoder()
+                sample = encoder.encode(state, lambda query: empty_reply)
+                self.assertEqual(set(sample.entity_ids), {0})
+                restored = FeatureEncoder()
+                restored.load_state_dict(encoder.state_dict())
+                with self.assertRaisesRegex(ValueError, "ID slot conflict"):
+                    restored.merge_state_dict(cache)
+                self.assertEqual(restored.encode(state), sample)
+
+    def test_restored_cache_rejects_moving_an_implicit_hash_slot(self):
+        identity = ("act2autochess", "chess", "a")
+        state = {"version": identity[0], "own": {"hand": [{"id": "a", "kind": "chess"}]}}
+        encoder = FeatureEncoder()
+        sample = encoder.encode(state, lambda query: {"entries": [{"id": query["id"], "desc": "public"}]})
+        self.assertIn(95, sample.entity_ids)
+        self.assertNotIn(identity, encoder.state_dict()["id_map"])
+
+        restored = FeatureEncoder()
+        restored.load_state_dict(encoder.state_dict())
+        cache = FeatureEncoder(id_map={identity: 8})
+        with self.assertRaisesRegex(ValueError, "ID slot conflict"):
+            restored.merge_state_dict(cache.state_dict())
+        self.assertEqual(restored.encode(state), sample)
+        restored.merge_state_dict(FeatureEncoder(id_map={identity: 95}).state_dict())
+        self.assertEqual(restored.encode(state), sample)
+
     def test_displayed_price_and_missing_recipe(self):
         state = {
             'version': 'act3autochess@V3_1',
